@@ -84,6 +84,7 @@ static void ShowOptions(void)
     "  -f  -fast          Reuse original nodes to build faster\n"
     "  -w  -warn          Show extra warning messages\n"
     "  -xr -noreject      Don't clobber the REJECT map\n"
+    "  -n  -n64           Split subsectors to prevent N64 texture distortion\n"
     "  -e  -compedge      Compress edges by blockmap removal\n"
 	"  -nb -noblockrem    Don't remove lines from blockmap\n"
     "\n");

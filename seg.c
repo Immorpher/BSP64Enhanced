@@ -1313,6 +1313,54 @@ void FindLimits(superblock_t *seg_list, bbox_t *bbox)
 }
 
 
+
+//
+// -n64 helper linedef
+//
+// A subsector gets its sector from one of its real segs, so a cut which
+// would leave one side with only minisegs cannot be used as it is.  The two
+// minisegs of such a cut become the two sides of a new two-sided linedef
+// inside the sector: the same sector on both sides, no textures, hidden on
+// the automap, left out of the blockmap and not blocking.  It lies on the
+// cut through a convex subsector, so it cannot cross any existing line.
+//
+int n64_helper_lines = FALSE;
+
+static void MakeHelperLine(seg_t *seg, seg_t *buddy)
+{
+  linedef_t *line = NewLinedef();
+  sidedef_t *right = NewSidedef();
+  sidedef_t *left = NewSidedef();
+  sector_t *sec = seg->sector;
+
+  right->sector = left->sector = sec;
+  sec->ref_count += 2;
+  right->index = num_sidedefs - 2;
+  left->index = num_sidedefs - 1;
+  right->ref_count = left->ref_count = 1;
+  /* texture hashes 0 are "no texture" (the most common value in Doom 64 maps) */
+
+  line->index = num_linedefs - 1;
+  line->start = seg->start;
+  line->end = seg->end;
+  line->start->ref_count++;
+  line->end->ref_count++;
+  line->right = right;
+  line->left = left;
+  line->two_sided = TRUE;
+  line->self_ref = TRUE;
+  line->flags = LINEFLAG_TWO_SIDED | LINEFLAG_HIDE_AUTOMAP;
+  line->specials[1] = LINEFLAG_NO_BLOCKMAP;
+
+  seg->linedef = line;
+  seg->side = 0;
+  seg->source_line = line;
+
+  buddy->linedef = line;
+  buddy->side = 1;
+  buddy->source_line = line;
+}
+
 //
 // AddMinisegs
 //
@@ -1489,6 +1537,9 @@ void AddMinisegs(seg_t *part,
     seg->index = buddy->index = -1;
 
     seg->source_line = buddy->source_line = part->linedef;
+
+    if (n64_helper_lines && seg->sector)
+      MakeHelperLine(seg, buddy);
 
     RecomputeSeg(seg);
     RecomputeSeg(buddy);

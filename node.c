@@ -841,6 +841,470 @@ static void DebugShowSegs(superblock_t *seg_list)
 }
 #endif
 
+/*
+ * Doom 64 stores flat texture coordinates in signed 16-bit values with
+ * five fractional bits.  The engine chooses the flat's origin from the
+ * first vertex in the clockwise LEAFS polygon, rounded down to 64 map
+ * units.  Keep this calculation in step with VertexFixed() in level.c,
+ * since those are the coordinates which are actually written to WAD.
+ */
+static double N64FixedWorld(double value)
+{
+  return floor(value * 65536.0 + 0.5) / 65536.0;
+}
+
+static void N64CountSegs(superblock_t *block, int *count)
+{
+  int i;
+  seg_t *cur;
+
+  for (cur=block->segs; cur; cur=cur->next)
+    (*count)++;
+
+  for (i=0; i < 2; i++)
+    if (block->subs[i])
+      N64CountSegs(block->subs[i], count);
+}
+
+static void N64FillSegs(superblock_t *block, seg_t **array, int *pos)
+{
+  seg_t *cur;
+  seg_t **local;
+  int i, count = 0;
+
+  /* CreateSubsecWorker prepends each block's segs, then processes child
+     zero followed by child one.  Reproduce its final list order exactly. */
+  if (block->subs[1])
+    N64FillSegs(block->subs[1], array, pos);
+  if (block->subs[0])
+    N64FillSegs(block->subs[0], array, pos);
+
+  for (cur=block->segs; cur; cur=cur->next)
+    count++;
+
+  if (count == 0)
+    return;
+
+  local = (seg_t **) UtilCalloc(count * sizeof(seg_t *));
+  for (cur=block->segs, i=0; cur; cur=cur->next)
+    local[i++] = cur;
+
+  for (i=count-1; i >= 0; i--)
+    array[(*pos)++] = local[i];
+
+  UtilFree(local);
+}
+
+static int N64SegFirstScore(seg_t *seg)
+{
+  if (!seg->linedef)
+    return 0;
+
+  return seg->linedef->self_ref ? 2 : 3;
+}
+
+static int N64CanCompactMerge(seg_t *a, seg_t *b)
+{
+  double dx, dy, len, dist, dot;
+
+  if (a->end != b->start)
+    return FALSE;
+
+  if (a->linedef || b->linedef)
+    return (a->linedef == b->linedef && a->side == b->side);
+
+  dx = b->end->x - a->start->x;
+  dy = b->end->y - a->start->y;
+  len = sqrt(dx*dx + dy*dy);
+  if (len < (1.0 / 128.0))
+    return FALSE;
+
+  dist = ((a->end->x - a->start->x) * dy -
+          (a->end->y - a->start->y) * dx) / len;
+  if (fabs(dist) > (1.0 / 128.0))
+    return FALSE;
+
+  dot = (a->end->x - a->start->x) * dx +
+        (a->end->y - a->start->y) * dy;
+  if (dot <= 0)
+    return FALSE;
+
+  dot = (b->end->x - b->start->x) * dx +
+        (b->end->y - b->start->y) * dy;
+  return (dot > 0);
+}
+
+/* narrowest width of the polygon: the smallest distance between two parallel
+   lines, one along an edge, that holds all the vertices */
+#ifndef N64_THIN_WIDTH
+#define N64_THIN_WIDTH 32.0
+#endif
+static double N64MinWidth(seg_t **compact, int m)
+{
+  double best = 1e30;
+  int i, j;
+
+  for (i=0; i < m; i++)
+  {
+    vertex_t *a = compact[i]->start;
+    vertex_t *b = compact[(i + 1) % m]->start;
+    double dx = b->x - a->x, dy = b->y - a->y;
+    double len = sqrt(dx*dx + dy*dy), w = 0.0;
+
+    if (len < 1.0 / 128.0)
+      continue;
+
+    for (j=0; j < m; j++)
+    {
+      vertex_t *q = compact[j]->start;
+      double d = fabs(dx * (q->y - a->y) - dy * (q->x - a->x)) / len;
+      if (d > w)
+        w = d;
+    }
+    if (w < best)
+      best = w;
+  }
+  return best;
+}
+
+
+static boolean_g N64SubsecFits(superblock_t *block, boolean_g *bad_x,
+    boolean_g *bad_y, double *over_x, double *over_y)
+{
+  seg_t **array;
+  seg_t *first = NULL;
+  seg_t *work;
+  seg_t **compact;
+  int count = 0, pos = 0, i, m = 0;
+  int first_score = -1, first_index = 0;
+  double mid_x = 0.0, mid_y = 0.0;
+  double base_x, base_y;
+
+  N64CountSegs(block, &count);
+  if (count <= 0)
+    return TRUE;
+
+  array = (seg_t **) UtilCalloc(count * sizeof(seg_t *));
+  N64FillSegs(block, array, &pos);
+
+  for (i=0; i < count; i++)
+  {
+    mid_x += array[i]->start->x + array[i]->end->x;
+    mid_y += array[i]->start->y + array[i]->end->y;
+  }
+
+  mid_x /= (double)(count * 2);
+  mid_y /= (double)(count * 2);
+
+  /* Reproduce ClockwiseOrder()'s stable double-bubble angle sort exactly. */
+  i = 0;
+  while (i + 1 < count)
+  {
+    angle_g angle1 = UtilComputeAngle(array[i]->start->x - mid_x,
+                                      array[i]->start->y - mid_y);
+    angle_g angle2 = UtilComputeAngle(array[i+1]->start->x - mid_x,
+                                      array[i+1]->start->y - mid_y);
+
+    if (angle1 + ANG_EPSILON < angle2)
+    {
+      seg_t *swap = array[i];
+      array[i] = array[i+1];
+      array[i+1] = swap;
+      if (i > 0) i--;
+    }
+    else
+      i++;
+  }
+
+  /* ClockwiseOrder() rotates the sorted array to the first preferred seg. */
+  for (i=0; i < count; i++)
+  {
+    int score = N64SegFirstScore(array[i]);
+    if (score > first_score)
+    {
+      first = array[i];
+      first_score = score;
+      first_index = i;
+    }
+  }
+
+  if (!first)
+  {
+    UtilFree(array);
+    return TRUE;
+  }
+
+  if (first_index > 0)
+  {
+    seg_t **rotated = (seg_t **) UtilCalloc(count * sizeof(seg_t *));
+    for (i=0; i < count; i++)
+      rotated[i] = array[(i + first_index) % count];
+    UtilFree(array);
+    array = rotated;
+  }
+
+  /* CompactBspTree() can merge the last and first seg, rotating the first
+     LEAFS vertex.  Simulate its merge pass so the tested origin is exact. */
+  work = (seg_t *) UtilCalloc(count * sizeof(seg_t));
+  compact = (seg_t **) UtilCalloc(count * sizeof(seg_t *));
+  for (i=0; i < count; i++)
+  {
+    work[i] = *array[i];
+    work[i].next = NULL;
+  }
+
+  /* CompactSubsector() intentionally leaves polygons with fewer than
+     four segs untouched. */
+  if (count < 4)
+  {
+    for (i=0; i < count; i++)
+      compact[m++] = &work[i];
+  }
+  else
+  {
+    for (i=0; i < count; i++)
+    {
+      if (m > 0 && N64CanCompactMerge(compact[m-1], &work[i]))
+      {
+        compact[m-1]->end = work[i].end;
+        continue;
+      }
+      compact[m++] = &work[i];
+    }
+
+    if (m > 3 && N64CanCompactMerge(compact[m-1], compact[0]))
+    {
+      compact[m-1]->end = compact[0]->end;
+      for (i=1; i < m; i++)
+        compact[i-1] = compact[i];
+      m--;
+    }
+  }
+
+  first = (m > 0) ? compact[0] : array[0];
+  base_x = floor(N64FixedWorld(first->start->x) / 64.0) * 64.0;
+  base_y = floor(N64FixedWorld(first->start->y) / 64.0) * 64.0;
+  *bad_x = *bad_y = FALSE;
+  *over_x = *over_y = 0.0;
+
+  /* Validate the actual compacted polygon.  The N64 renderer triangulates
+     a leaf as a fan, so a concave polygon is not a safe leaf. */
+  {
+    int sign = 0;
+    boolean_g concave = FALSE;
+    for (i=0; i < m; i++)
+    {
+      vertex_t *a = compact[i]->start;
+      vertex_t *b = compact[(i + 1) % m]->start;
+      vertex_t *c = compact[(i + 2) % m]->start;
+      double cross = (b->x - a->x) * (c->y - b->y) -
+                     (b->y - a->y) * (c->x - b->x);
+      int this_sign = (cross > 1.0 / 65536.0) ? 1 :
+                      (cross < -1.0 / 65536.0) ? -1 : 0;
+      if (this_sign != 0)
+      {
+        if (sign != 0 && sign != this_sign)
+          concave = TRUE;
+        sign = this_sign;
+      }
+    }
+
+    if (concave)
+    {
+      bbox_t poly_bounds;
+      int width, height;
+      FindLimits(block, &poly_bounds);
+      width = poly_bounds.maxx - poly_bounds.minx;
+      height = poly_bounds.maxy - poly_bounds.miny;
+      if (width >= height)
+      {
+        *bad_x = TRUE;
+        *over_x = (double) MAX(width, 1);
+      }
+      else
+      {
+        *bad_y = TRUE;
+        *over_y = (double) MAX(height, 1);
+      }
+    }
+  }
+
+  /* Keep long, THIN leaves from reaching enormous projected coordinates near the
+     camera (a sliver a few units wide and many hundreds long can draw as a
+     diagonal line across the view).  Wide leaves are fine, however long: the
+     original maps have leaves over 1500 units across.  A leaf under N64_THIN_WIDTH
+     units wide is cut when it is longer than 512 units.  (8 let 15-unit-wide
+     leaves of 1100 units through, and a streak came back on MAP00; 32 adds only a
+     few more cuts on the original maps.) */
+  {
+    bbox_t poly_bounds;
+    int width, height;
+    FindLimits(block, &poly_bounds);
+    width = poly_bounds.maxx - poly_bounds.minx;
+    height = poly_bounds.maxy - poly_bounds.miny;
+    if (m >= 3 && (width > 512 || height > 512) && N64MinWidth(compact, m) < N64_THIN_WIDTH)
+    {
+      if (width >= height)
+      {
+        *bad_x = TRUE;
+        if ((double)(width - 512) > *over_x)
+          *over_x = (double)(width - 512);
+      }
+      else
+      {
+        *bad_y = TRUE;
+        if ((double)(height - 512) > *over_y)
+          *over_y = (double)(height - 512);
+      }
+    }
+  }
+
+  /* Removed collinear vertices cannot be used by LEAFS.  Check the
+     compacted starts, which are the exact vertices that will be written. */
+  for (i=0; i < m; i++)
+  {
+    double x = N64FixedWorld(compact[i]->start->x);
+    double y = N64FixedWorld(compact[i]->start->y);
+    double s = (x - base_x) * 32.0;
+    double t = (y - base_y) * 32.0;
+    double sx = (s < -32768.0) ? (-32768.0 - s) :
+                (s > 32767.0) ? (s - 32767.0) : 0.0;
+    double ty = (t < -32768.0) ? (-32768.0 - t) :
+                (t > 32767.0) ? (t - 32767.0) : 0.0;
+
+    if (sx > 0.0)
+    {
+      *bad_x = TRUE;
+      if (sx > *over_x) *over_x = sx;
+    }
+    if (ty > 0.0)
+    {
+      *bad_y = TRUE;
+      if (ty > *over_y) *over_y = ty;
+    }
+  }
+
+  UtilFree(compact);
+  UtilFree(work);
+  UtilFree(array);
+  return !(*bad_x || *bad_y);
+}
+
+/*
+ * Make a temporary, axis-aligned BSP divider through a real boundary seg
+ * along the overflowing coordinate.  It is deliberately not a linedef:
+ * the normal seg splitter creates the required paired minisegs at its cuts.
+ */
+static void N64FindLongestRealSeg(superblock_t *block, int axis,
+    seg_t **best)
+{
+  int i;
+  seg_t *cur;
+
+  for (cur=block->segs; cur; cur=cur->next)
+  {
+    double extent;
+
+    if (!cur->linedef)
+      continue;
+
+    extent = (axis == 0) ? fabs(cur->end->x - cur->start->x) :
+                           fabs(cur->end->y - cur->start->y);
+
+    if (extent > 1.0 && (!*best || extent >
+        ((axis == 0) ? fabs((*best)->end->x - (*best)->start->x) :
+                       fabs((*best)->end->y - (*best)->start->y))))
+      *best = cur;
+  }
+
+  for (i=0; i < 2; i++)
+    if (block->subs[i])
+      N64FindLongestRealSeg(block->subs[i], axis, best);
+}
+
+static boolean_g N64MakePartition(superblock_t *block, seg_t *part,
+    vertex_t *start, vertex_t *end, boolean_g bad_x, boolean_g bad_y,
+    double over_x, double over_y)
+{
+  bbox_t bounds;
+  seg_t *longest = NULL;
+  int axis;
+  int mid;
+
+  FindLimits(block, &bounds);
+
+  /* A vertical divider reduces X extent; a horizontal divider reduces Y.
+     Prefer the coordinate with the larger actual overflow. */
+  axis = (bad_x && (!bad_y || over_x >= over_y)) ? 0 : 1;
+  N64FindLongestRealSeg(block, axis, &longest);
+
+  /* A degenerate boundary arrangement may not have a real seg spanning
+     the preferred axis.  Try the other overflowing coordinate once. */
+  if (!longest && bad_x && bad_y)
+  {
+    axis = 1 - axis;
+    N64FindLongestRealSeg(block, axis, &longest);
+  }
+
+  if (!longest)
+  {
+    /* No real linedef spans the axis.  The divider is only a BSP cut (a helper
+       linedef is added later when a side needs a real seg), so cut through the
+       middle of the leaf's own bounding box. */
+    axis = (bad_x && (!bad_y || over_x >= over_y)) ? 0 : 1;
+    if (axis == 0 && bounds.maxx - bounds.minx >= 2 && bounds.maxy > bounds.miny)
+    {
+      mid = (int) floor((bounds.minx + bounds.maxx) / 2.0);
+      start->x = end->x = (float_g) mid;
+      start->y = (float_g) bounds.miny;
+      end->y = (float_g) bounds.maxy;
+    }
+    else if (axis == 1 && bounds.maxy - bounds.miny >= 2 && bounds.maxx > bounds.minx)
+    {
+      mid = (int) floor((bounds.miny + bounds.maxy) / 2.0);
+      start->y = end->y = (float_g) mid;
+      start->x = (float_g) bounds.minx;
+      end->x = (float_g) bounds.maxx;
+    }
+    else
+      return FALSE;
+  }
+  else if (axis == 0 && bounds.maxy > bounds.miny)
+  {
+    mid = (int) floor((longest->start->x + longest->end->x) / 2.0);
+    if (mid <= MIN(longest->start->x, longest->end->x) ||
+        mid >= MAX(longest->start->x, longest->end->x))
+      mid = (int) ceil((longest->start->x + longest->end->x) / 2.0);
+
+    start->x = end->x = (float_g) mid;
+    start->y = (float_g) bounds.miny;
+    end->y = (float_g) bounds.maxy;
+  }
+  else if (axis == 1 && bounds.maxx > bounds.minx)
+  {
+    mid = (int) floor((longest->start->y + longest->end->y) / 2.0);
+    if (mid <= MIN(longest->start->y, longest->end->y) ||
+        mid >= MAX(longest->start->y, longest->end->y))
+      mid = (int) ceil((longest->start->y + longest->end->y) / 2.0);
+
+    start->y = end->y = (float_g) mid;
+    start->x = (float_g) bounds.minx;
+    end->x = (float_g) bounds.maxx;
+  }
+  else
+    return FALSE;
+
+  memset(part, 0, sizeof(*part));
+  part->start = start;
+  part->end = end;
+  /* A unique non-NULL source prevents the NULL miniseg source from
+     making DivideOneSeg think every boundary seg lies on this divider. */
+  part->source_line = (linedef_t *) part;
+  RecomputeSeg(part);
+
+  return TRUE;
+}
+
 //
 // BuildNodes
 //
@@ -849,6 +1313,11 @@ glbsp_ret_e BuildNodes(superblock_t *seg_list,
 {
   node_t *node;
   seg_t *best;
+  seg_t n64_part;
+  vertex_t n64_start, n64_end;
+  boolean_g artificial = FALSE;
+  boolean_g n64_bad_x = FALSE, n64_bad_y = FALSE;
+  double n64_over_x = 0.0, n64_over_y = 0.0;
 
   superblock_t *rights;
   superblock_t *lefts;
@@ -876,12 +1345,31 @@ glbsp_ret_e BuildNodes(superblock_t *seg_list,
     if (cur_comms->cancelled)
       return GLBSP_E_Cancelled;
 
-#   if DEBUG_BUILDER
-    PrintDebug("Build: CONVEX\n");
-#   endif
+    if (!cur_info || !cur_info->n64 ||
+        N64SubsecFits(seg_list, &n64_bad_x, &n64_bad_y,
+                      &n64_over_x, &n64_over_y))
+    {
+#     if DEBUG_BUILDER
+      PrintDebug("Build: CONVEX\n");
+#     endif
 
-    *S = CreateSubsec(seg_list);
-    return GLBSP_E_OK;
+      *S = CreateSubsec(seg_list);
+      return GLBSP_E_OK;
+    }
+
+    if (!N64MakePartition(seg_list, &n64_part, &n64_start, &n64_end,
+                          n64_bad_x, n64_bad_y, n64_over_x, n64_over_y))
+    {
+      SetErrorMsg("-n64 cannot subdivide an oversized subsector near (%1.0f,%1.0f).\n"
+          "The subsector is too small to cut on the axis that overflows.",
+          (bbox->minx + bbox->maxx) / 2.0,
+          (bbox->miny + bbox->maxy) / 2.0);
+      return GLBSP_E_Unknown;
+    }
+
+    best = &n64_part;
+    artificial = TRUE;
+    PrintVerbose("N64: Adding an artificial BSP partition to keep flat texture coordinates in range.\n");
   }
 
 # if DEBUG_BUILDER
@@ -912,15 +1400,27 @@ glbsp_ret_e BuildNodes(superblock_t *seg_list,
 
   DisplayTicker();
 
+  /* -n64: every subsector needs a real seg (the engine reads its sector from
+     one).  If this artificial cut would leave one side with only minisegs, the
+     new cut is made of a real helper linedef instead (see MakeHelperLine). */
+  n64_helper_lines = (artificial && (rights->real_num == 0 || lefts->real_num == 0));
+
   AddMinisegs(best, lefts, rights, cut_list);
+
+  n64_helper_lines = FALSE;
 
   *N = node = NewNode();
 
-  assert(best->linedef);
-
-  //villsa - added type casting to shut up the compiler
-  if (best->side == 0)
+  if (artificial || !best->linedef)
   {
+    node->x  = (int)best->start->x;
+    node->y  = (int)best->start->y;
+    node->dx = (int)best->end->x - node->x;
+    node->dy = (int)best->end->y - node->y;
+  }
+  else if (best->side == 0)
+  {
+    //villsa - added type casting to shut up the compiler
     node->x  = (int)best->linedef->start->x;
     node->y  = (int)best->linedef->start->y;
     node->dx = (int)best->linedef->end->x - node->x;
@@ -1077,6 +1577,93 @@ void NormaliseBspTree(node_t *root)
   }
 }
 
+
+//
+// N64FixLeafOrigins  (-n64)
+//
+// The engine takes the texture origin of a floor or ceiling from the FIRST
+// vertex of its leaf, and the coordinates from it must stay inside signed
+// 16 bits (+-1024 units, 5 fractional bits).  The split test predicts which
+// vertex will be first, but a leaf is a ring, so after the tree is final any
+// vertex can be made first.  If the first vertex does not work and another
+// does, rotate the ring (the seg numbers stay in order, so SEGS and LEAFS
+// stay in step).  A leaf where no vertex works is reported.
+//
+void N64FixLeafOrigins(void)
+{
+  int i, j, k, fixed = 0, hopeless = 0;
+
+  for (i=0; i < num_subsecs; i++)
+  {
+    subsec_t *sub = LookupSubsec(i);
+    int count = sub->seg_count, best = -1;
+    seg_t **array;
+    int *indices;
+    seg_t *cur;
+
+    if (count < 3)
+      continue;
+
+    array = (seg_t **) UtilCalloc(count * sizeof(seg_t *));
+    indices = (int *) UtilCalloc(count * sizeof(int));
+
+    for (cur=sub->seg_list, j=0; cur && j < count; cur=cur->next, j++)
+    {
+      array[j] = cur;
+      indices[j] = cur->index;
+    }
+
+    if (j == count)
+    {
+      for (k=0; k < count && best < 0; k++)
+      {
+        double bx, by;
+        boolean_g good = TRUE;
+
+        /* the first entry stays a real seg when it is one now */
+        if (array[0]->linedef && !array[k]->linedef)
+          continue;
+
+        bx = floor(N64FixedWorld(array[k]->start->x) / 64.0) * 64.0;
+        by = floor(N64FixedWorld(array[k]->start->y) / 64.0) * 64.0;
+
+        for (j=0; j < count && good; j++)
+        {
+          double s = (N64FixedWorld(array[j]->start->x) - bx) * 32.0;
+          double t = (N64FixedWorld(array[j]->start->y) - by) * 32.0;
+          if (s < -32767.0 || s > 32767.0 || t < -32767.0 || t > 32767.0)
+            good = FALSE;
+        }
+
+        if (good)
+          best = k;
+      }
+
+      if (best > 0)
+      {
+        /* rotate so that array[best] is first, keep the old numbering order */
+        for (j=0; j < count; j++)
+        {
+          cur = array[(best + j) % count];
+          cur->next = (j + 1 < count) ? array[(best + j + 1) % count] : NULL;
+          cur->index = indices[j];
+        }
+        sub->seg_list = array[best];
+        fixed++;
+      }
+      else if (best < 0)
+        hopeless++;
+    }
+
+    UtilFree(array);
+    UtilFree(indices);
+  }
+
+  if (fixed > 0)
+    PrintVerbose("N64: Rotated the vertex order of %d leaves to keep flat texture coordinates in range.\n", fixed);
+  if (hopeless > 0)
+    PrintMiniWarn("N64: %d leaves still have flat texture coordinates out of range.\n", hopeless);
+}
 
 //
 // CompactBspTree

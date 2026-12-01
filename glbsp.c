@@ -67,6 +67,7 @@ const nodebuildinfo_t default_buildinfo =
   FALSE,   // no_trials
   FALSE,   // factor_given
   FALSE,   // no_origin_search
+  FALSE,   // n64
 
   DEFAULT_BLOCK_LIMIT,   // block_limit
 
@@ -257,6 +258,7 @@ glbsp_ret_e GlbspParseArgs(nodebuildinfo_t *info,
     HANDLE_BOOLEAN2("xu", "noprune",     no_prune)
     HANDLE_BOOLEAN2("xt", "notrials",    no_trials)
     HANDLE_BOOLEAN2("xo", "noorigin",    no_origin_search)
+    HANDLE_BOOLEAN2("n", "n64", n64)
 
     // to err is human...
     HANDLE_BOOLEAN("noprogress",  no_progress)
@@ -406,6 +408,9 @@ static glbsp_ret_e BuildLevelOnce(int preset, int final, long *score)
   {
     ClockwiseBspTree(root_node);
     CompactBspTree(root_node);
+
+    if (cur_info->n64)
+      N64FixLeafOrigins();
 
     if (! final)
     {

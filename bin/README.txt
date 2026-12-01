@@ -1,4 +1,4 @@
-# BSP64 Enhanced 1.17
+# BSP64 Enhanced 1.18
 
 This is a multi-threaded nodebuilder for Doom 64 which has blockmap optimization, sidedef compression, and reject optimization features. It originates from Diema's DMA-BSP64 (https://github.com/darkhaven3/dma-bsp64) which adds features from ZokumBSP (https://doomwiki.org/wiki/ZokumBSP) to Kaiser's D64BSP (https://github.com/MP2E/d64bsp), which is based on glBSP (https://doomwiki.org/wiki/GlBSP), which is further based on the original BSP (https://doomwiki.org/wiki/BSP_(node_builder)).
 
@@ -26,9 +26,13 @@ Sectors can be removed from the `REJECT` lump with the special 999 (Blind To Mon
 
 ### Compress Edges Mode
 
-In addition to all of the features in the normal mode, the compress edges mode will more aggressively omit lines from the blockmap. Specifically non-special lines that border sectors that have floors within 16 units high (or lower) and the ceiling gap from the floor is at least 64 units high (or greater) will be omitted. Small steps and gaps are preserved in the blockmap for traversal and collision reasons. Consequences of this allows enemies to traverse stairs and steps more easily. There are rare cases where a player might be able to approach a wall too closely. If this is undesirable a sector can be tagged or the line definitions can be made into special lines to exclude them from blockmap compression.
+In addition to all of the features in the normal mode, the compress edges mode (use `-compedge` or `-e`) will more aggressively omit lines from the blockmap. Specifically non-special lines that border sectors that have floors within 16 units high (or lower) and the ceiling gap from the floor is at least 64 units high (or greater) will be omitted. Small steps and gaps are preserved in the blockmap for traversal and collision reasons. Consequences of this allows enemies to traverse stairs and steps more easily. There are rare cases where a player might be able to approach a wall too closely. If this is undesirable a sector can be tagged or the line definitions can be made into special lines to exclude them from blockmap compression.
 
 Special lines are line definitions that contain a special (actions, macros, and switch properties), have a non-zero tag, border sectors with differing tags, or use any flags which specifically block movement (one-sided, block projectiles, block monsters, and ect...). These special lines are excluded from edge compression, thus any of these properties can be added to any line (or a tag to a sector) where you may not want enemies or players being able to approach closely to.
+
+### N64 Mode
+
+Use `-n64` (or `-n`) to check each finished subsector to see if it fits the Doom 64 coordinate range on the Nintendo 64. When a subsector exceeds that range, BSP64 Enhanced attempts an additional BSP partition through a real linedef segment that is not shown on the map and hidden from the blockmap. N64 mode also subdivides final leaves whose X or Y extent exceeds 512 map units and checks the compacted leaf polygon for convexity before accepting it.
 
 ### Command-line Commands
 
@@ -40,6 +44,7 @@ General Options:
 +  -w  -warn          Show extra warning messages
 +  -xr -noreject      Don't clobber the REJECT map
 +  -e  -compedge      Compress edges by blockmap removal
++  -n  -n64           Split subsectors to prevent N64 texture distortion
 +  -nb -noblockrem    Don't remove lines from blockmap
 
 Advanced Options:

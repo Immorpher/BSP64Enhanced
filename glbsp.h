@@ -106,6 +106,7 @@ typedef struct nodebuildinfo_s
   boolean_g no_trials;      // build only once, with the classic cost
   boolean_g factor_given;   // -c was used (implies no_trials)
   boolean_g no_origin_search; // use the usual blockmap origin only
+  boolean_g n64;              // split subsectors whose flat texture coords overflow
 
   int block_limit;
 

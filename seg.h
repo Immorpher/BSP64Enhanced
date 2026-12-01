@@ -111,6 +111,7 @@ void SeparateSegs(superblock_t *seg_list, seg_t *part,
 // given seg lists (one miniseg on each side).  All the intersection
 // structures will be freed back into a quick-alloc list.
 //
+extern int n64_helper_lines;  // -n64: make real helper linedefs from new minisegs
 void AddMinisegs(seg_t *part, 
     superblock_t *left_list, superblock_t *right_list, 
     intersection_t *cut_list);
