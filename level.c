@@ -566,6 +566,23 @@ static INLINE_G int VertexFixed(double v)
 #define VERTEX_HARD_LIMIT  65536   // unsigned 16-bit index (file format)
 #endif
 
+//
+// Vertices made by splitting a seg that land within 1/256 of a whole number are
+// written on the whole number.  The engine draws a vertex as (x >> 16), so
+// 1103.996 would be drawn at 1103 next to a neighbour at 1104.  This is done
+// when the vertices are written, after the tree is finished, so it cannot change
+// how the tree is built; 1/256 is inside the 1/128 DIST_EPSILON, so a seg still
+// lies on its line as far as the tool is concerned.
+//
+#define SNAP_EPSILON  (1.0 / 256.0)
+
+static float_g SnapNearWhole(float_g value)
+{
+  float_g whole = floor(value + 0.5);
+
+  return (fabs(value - whole) <= SNAP_EPSILON) ? whole : value;
+}
+
 void PutVertices(void)
 {
   int count, i;
@@ -611,8 +628,8 @@ void PutVertices(void)
         continue;
       }
 
-      raw.x = SINT32(VertexFixed(vert->x));
-      raw.y = SINT32(VertexFixed(vert->y));
+      raw.x = SINT32(VertexFixed(SnapNearWhole(vert->x)));
+      raw.y = SINT32(VertexFixed(SnapNearWhole(vert->y)));
       vert->index = real_vert_num + gl_count;
       gl_count++;
 

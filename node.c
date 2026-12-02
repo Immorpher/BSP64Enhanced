@@ -1099,8 +1099,14 @@ static boolean_g N64SubsecFits(superblock_t *block, boolean_g *bad_x,
       vertex_t *c = compact[(i + 2) % m]->start;
       double cross = (b->x - a->x) * (c->y - b->y) -
                      (b->y - a->y) * (c->x - b->x);
-      int this_sign = (cross > 1.0 / 65536.0) ? 1 :
-                      (cross < -1.0 / 65536.0) ? -1 : 0;
+      /* A vertex that bends the outline by less than DIST_EPSILON is on the
+         line of its neighbours as far as the tool is concerned (fractional
+         vertices can leave such a bend after a split), not a concave corner. */
+      double span = sqrt((c->x - a->x) * (c->x - a->x) +
+                         (c->y - a->y) * (c->y - a->y));
+      double tol = MAX(1.0 / 65536.0, span * DIST_EPSILON);
+      int this_sign = (cross > tol) ? 1 :
+                      (cross < -tol) ? -1 : 0;
       if (this_sign != 0)
       {
         if (sign != 0 && sign != this_sign)
@@ -1222,6 +1228,37 @@ static void N64FindLongestRealSeg(superblock_t *block, int axis,
       N64FindLongestRealSeg(block->subs[i], axis, best);
 }
 
+//
+// N64PickMid
+//
+// Whole-number cut position inside (lo, hi), as close to the middle as
+// possible.  Segs with fractional vertices can sit with an end exactly on a
+// whole number, so the position must be strictly inside the range (by more
+// than DIST_EPSILON) or the cut would leave every seg on one side.  When no
+// whole number fits, the exact middle is used.
+//
+static float_g N64PickMid(float_g lo, float_g hi)
+{
+  float_g mid = (lo + hi) / 2.0;
+  float_g best = floor(mid);
+  float_g cand[2];
+  int i;
+
+  cand[0] = floor(mid);
+  cand[1] = ceil(mid);
+
+  for (i=0; i < 2; i++)
+    if (cand[i] > lo + DIST_EPSILON && cand[i] < hi - DIST_EPSILON &&
+        (i == 0 || fabs(cand[1] - mid) < fabs(cand[0] - mid) ||
+         !(cand[0] > lo + DIST_EPSILON && cand[0] < hi - DIST_EPSILON)))
+      best = cand[i];
+
+  if (best > lo + DIST_EPSILON && best < hi - DIST_EPSILON)
+    return best;
+
+  return mid;
+}
+
 static boolean_g N64MakePartition(superblock_t *block, seg_t *part,
     vertex_t *start, vertex_t *end, boolean_g bad_x, boolean_g bad_y,
     double over_x, double over_y)
@@ -1230,6 +1267,7 @@ static boolean_g N64MakePartition(superblock_t *block, seg_t *part,
   seg_t *longest = NULL;
   int axis;
   int mid;
+  float_g midf;
 
   FindLimits(block, &bounds);
 
@@ -1271,23 +1309,19 @@ static boolean_g N64MakePartition(superblock_t *block, seg_t *part,
   }
   else if (axis == 0 && bounds.maxy > bounds.miny)
   {
-    mid = (int) floor((longest->start->x + longest->end->x) / 2.0);
-    if (mid <= MIN(longest->start->x, longest->end->x) ||
-        mid >= MAX(longest->start->x, longest->end->x))
-      mid = (int) ceil((longest->start->x + longest->end->x) / 2.0);
+    midf = N64PickMid(MIN(longest->start->x, longest->end->x),
+                      MAX(longest->start->x, longest->end->x));
 
-    start->x = end->x = (float_g) mid;
+    start->x = end->x = midf;
     start->y = (float_g) bounds.miny;
     end->y = (float_g) bounds.maxy;
   }
   else if (axis == 1 && bounds.maxx > bounds.minx)
   {
-    mid = (int) floor((longest->start->y + longest->end->y) / 2.0);
-    if (mid <= MIN(longest->start->y, longest->end->y) ||
-        mid >= MAX(longest->start->y, longest->end->y))
-      mid = (int) ceil((longest->start->y + longest->end->y) / 2.0);
+    midf = N64PickMid(MIN(longest->start->y, longest->end->y),
+                      MAX(longest->start->y, longest->end->y));
 
-    start->y = end->y = (float_g) mid;
+    start->y = end->y = midf;
     start->x = (float_g) bounds.minx;
     end->x = (float_g) bounds.maxx;
   }
