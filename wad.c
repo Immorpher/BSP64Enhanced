@@ -61,13 +61,13 @@ static wad_t wad;
 /* ---------------------------------------------------------------- */
 
 
-#define NUM_LEVEL_LUMPS  13
+#define NUM_LEVEL_LUMPS  15
 
 static const char *level_lumps[NUM_LEVEL_LUMPS]=
 {
   "THINGS", "LINEDEFS", "SIDEDEFS", "VERTEXES", "SEGS", 
   "SSECTORS", "NODES", "SECTORS", "REJECT", "BLOCKMAP",
-  "LEAFS", "LIGHTS", "MACROS"
+  "LEAFS", "LIGHTS", "MACROS", "FSURFACE", "ENHANCED"
 };
 
 static const char align_filler[4] = { 0, 0, 0, 0 };

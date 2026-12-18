@@ -36,6 +36,7 @@
 #include "structs.h"
 #include "util.h"
 #include "wad.h"
+#include "false_surface.h"
 
 
 const nodebuildinfo_t *cur_info = NULL;
@@ -427,6 +428,7 @@ static glbsp_ret_e BuildLevelOnce(int preset, int final, long *score)
             ComputeBspHeight(root_node->l.node));
 
       SaveLevel(root_node);
+      ret = FalseSurfaceBuild();
     }
   }
 
@@ -449,6 +451,9 @@ static glbsp_ret_e HandleLevel(void)
   glbsp_ret_e ret;
 
   int best_preset = 0;
+
+  ret = FalseSurfaceCheck();
+  if (ret != GLBSP_E_OK) return ret;
 
   // Unless the user picked a split cost with -c (or asked for -fast or
   // -notrials), the tree is built with the trial cost presets, and the

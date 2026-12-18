@@ -89,3 +89,7 @@ In the "mingw32.exe" command window, move to the BSP64 Enhanced directory, which
 Compile BSP64 Enhanced with the command "make".
 
 In the "bin" folder of the "BSP64Enhanced" directory you will now have the nodebuilder executables.
+
+## Experimental false surfaces
+
+See [FALSE_SURFACES.md](FALSE_SURFACES.md) for the opt-in ENHANCED (FS1) prototype.
