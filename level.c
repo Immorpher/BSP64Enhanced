@@ -504,6 +504,7 @@ void GetLinedefs(void)
         (line->left->sector == line->right->sector));
 
     line->index = i;
+    line->source_index = i;
   }
 }
 

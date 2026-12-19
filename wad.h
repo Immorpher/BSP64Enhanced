@@ -173,6 +173,7 @@ const char *GetLevelName(void);
 // copyable).
 //
 lump_t *FindLevelLump(const char *name);
+void RemoveLevelLump(const char *name);
 
 // tests if the level lump contains nothing but zeros.
 

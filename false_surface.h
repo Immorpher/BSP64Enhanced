@@ -3,4 +3,5 @@
 #include "glbsp.h"
 glbsp_ret_e FalseSurfaceCheck(void);
 glbsp_ret_e FalseSurfaceBuild(void);
+void FalseSurfaceClearRecovery(void);
 #endif

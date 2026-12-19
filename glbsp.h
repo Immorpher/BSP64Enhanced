@@ -108,6 +108,8 @@ typedef struct nodebuildinfo_s
   boolean_g no_origin_search; // use the usual blockmap origin only
   boolean_g n64;              // split subsectors whose flat texture coords overflow
 
+  boolean_g unbake;           // restore editable ENHANCED data, without building
+
   int block_limit;
 
   // private stuff -- values computed in GlbspParseArgs or

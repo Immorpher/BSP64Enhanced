@@ -92,4 +92,4 @@ In the "bin" folder of the "BSP64Enhanced" directory you will now have the nodeb
 
 ## Experimental false surfaces
 
-See [FALSE_SURFACES.md](FALSE_SURFACES.md) for the opt-in ENHANCED (FS1) prototype.
+See [FALSE_SURFACES.md](FALSE_SURFACES.md) for the opt-in ENHANCED (FS2) false surfaces, trimmed walls and floating volumes.

@@ -70,6 +70,7 @@ const nodebuildinfo_t default_buildinfo =
   FALSE,   // no_origin_search
   FALSE,   // n64
 
+  FALSE,   // unbake
   DEFAULT_BLOCK_LIMIT,   // block_limit
 
   FALSE,   // missing_output
@@ -260,6 +261,7 @@ glbsp_ret_e GlbspParseArgs(nodebuildinfo_t *info,
     HANDLE_BOOLEAN2("xt", "notrials",    no_trials)
     HANDLE_BOOLEAN2("xo", "noorigin",    no_origin_search)
     HANDLE_BOOLEAN2("n", "n64", n64)
+    HANDLE_BOOLEAN("unbake", unbake)
 
     // to err is human...
     HANDLE_BOOLEAN("noprogress",  no_progress)
@@ -453,7 +455,7 @@ static glbsp_ret_e HandleLevel(void)
   int best_preset = 0;
 
   ret = FalseSurfaceCheck();
-  if (ret != GLBSP_E_OK) return ret;
+  if (ret != GLBSP_E_OK || cur_info->unbake) return ret;
 
   // Unless the user picked a split cost with -c (or asked for -fast or
   // -notrials), the tree is built with the trial cost presets, and the
@@ -584,6 +586,7 @@ glbsp_ret_e GlbspBuildNodes(const nodebuildinfo_t *info,
   while (FindNextLevel())
   {
     ret = HandleLevel();
+    FalseSurfaceClearRecovery();
 
     if (ret != GLBSP_E_OK)
       break;

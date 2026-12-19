@@ -205,6 +205,7 @@ typedef struct linedef_s
   // linedef index.  Always valid after loading & pruning of zero
   // length lines has occurred.
   int index;
+  int source_index;  // Immutable authoring LINEDEFS index.
 }
 linedef_t;
 

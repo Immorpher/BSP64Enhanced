@@ -1026,6 +1026,17 @@ lump_t *FindLevelLump(const char *name)
   return cur;
 }
 
+// Remove a level lump entirely (including the distinction between absent and empty).
+void RemoveLevelLump(const char *name)
+{
+  lump_t *cur = FindLevelLump(name);
+  if (!cur) return;
+  if (cur->prev) cur->prev->next = cur->next;
+  else wad.current_level->lev_info->children = cur->next;
+  if (cur->next) cur->next->prev = cur->prev;
+  FreeLump(cur);
+}
+
 //
 // ReadWadFile
 //
