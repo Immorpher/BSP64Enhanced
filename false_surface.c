@@ -25,8 +25,6 @@
 
 #define BLANK 58801
 #define NONE 111
-#define MAX_GROUPS 32
-#define MAX_PLANES 8
 #define MAX_POLY 256
 #define GRID 8
 #define NIL 65535
@@ -41,25 +39,25 @@
 typedef struct { void *p; int n, cap, size, limit; } Vec;
 typedef struct { int h, top, bottom, light; } Plane;
 typedef struct {
-    int np, mins, maxs, template;
-    Plane p[MAX_PLANES];
-    int surfaces[MAX_PLANES+1], walls[MAX_PLANES-1], bottomwall, order[MAX_PLANES*2], no;
+    int np, mins, maxs, template, independent;
+    Plane *p;
+    int *surfaces, *walls, bottomwall, *order, no;
 } Group;
 typedef struct { double x,y; } Point;
 typedef struct { Point p[MAX_POLY]; int n; } Poly;
 typedef struct { int line, owner, source, side, standalone, covered; double covered_length; } Wall;
 typedef struct { int donor, ceiling; } SurfaceRef;
-typedef struct { int n; SurfaceRef ref[MAX_PLANES]; } SurfaceSet;
+typedef struct { int n, capacity; SurfaceRef *ref; } SurfaceSet;
 /* A closed visual slab uses the donor floor as its lower bound and ceiling
  * as its upper bound. Caps face outwards, not into the slab. */
 typedef struct { int donor, lo, hi, top, bottom; } Volume;
-typedef struct { int n; Volume v[MAX_PLANES]; } VolumeSet;
-typedef struct { int receiver, donor, next, used; } WallRef;
+typedef struct { int n, capacity; Volume *v; } VolumeSet;
+typedef struct { int receiver, donor, next, used; unsigned handled; } WallRef;
 typedef struct {
     Vec vert, line, side, sec, seg, ss, leaf, node, walls, wallrefs;
     SurfaceSet *refs;
     VolumeSet *volumes;
-    unsigned char *volume_edge;
+    unsigned char *volume_edge, *mixed_band;
     int nvolumes;
     int *physical_alias; /* original line -> blank physical BSP-only helper */
     int *source_to_line, *wallhead, *parent, *bandhead, *bandnext;
@@ -74,7 +72,7 @@ typedef struct {
     int oldsegs, oldsubs, oldnodes, oldsecs, oldlines, oldverts, oldleafbytes;
     int *leafpos, *membership, *anchor, *localowner, *solidback, *vertexhash;
     unsigned char *visited;
-    Group groups[MAX_GROUPS]; int ng;
+    Group *groups; int ng;
     int ax, split;
     int anchor_v1, anchor_v2;
     char *meta;
@@ -85,6 +83,20 @@ static FS *ctx;
 #define AT(v,T,i) (((T *)(v).p)[i])
 static void fail(const char *s) { SetErrorMsg("ENHANCED: %s",s); longjmp(ctx->fail,1); }
 static void *checked(size_t n) { void *p=calloc(n?n:1,1); if(!p) fail("out of memory"); return p; }
+/* Relationship arrays are bounded by the eventual native output format,
+ * not by an arbitrary eight-layer limit. Keep allocations owned by ctx
+ * so the longjmp error path can release partially built maps. */
+static void *grow_refs(void *p,int *capacity,int n,size_t item) {
+    if(n>=MAX_RECORDS)fail("too many relationships for native map format");
+    if(n<*capacity)return p;
+    int next=*capacity?*capacity*2:4;
+    void *q;
+    if(next>MAX_RECORDS)next=MAX_RECORDS;
+    q=realloc(p,(size_t)next*item);
+    if(!q)fail("out of memory growing surface relationships");
+    *capacity=next;
+    return q;
+}
 static void init(Vec *v,int size,int lim) { v->size=size;v->limit=lim; }
 static int append(Vec *v,const void *p) {
     int i=v->n;
@@ -119,6 +131,7 @@ static int sideowner(raw_linedef_t l,int flip) {
     int s=flip?l.sidedef2:l.sidedef1;
     if(s==NIL)return -1;
     if(s>=ctx->side.n)fail("invalid sidedef index");
+    if(AT(ctx->side,raw_sidedef_t,s).sector>=ctx->sec.n)fail("invalid sidedef sector index");
     return AT(ctx->side,raw_sidedef_t,s).sector;
 }
 static int segowner(raw_seg_t s) {
@@ -142,7 +155,12 @@ static void validate_groups(void) {
     int i,j;Group *g;
     for(i=0;i<ctx->ng;i++){
         g=&ctx->groups[i];qsort(g->p,g->np,sizeof(Plane),plane_cmp);
-        for(j=0;j<g->np;j++)if(g->p[j].h<=g->mins||g->p[j].h>=g->maxs||(j&&g->p[j].h==g->p[j-1].h))fail("plane heights must be distinct and inside group vertical bounds");
+        /* Coincident/out-of-range surfaces cannot be stacked into the
+         * old adjoining vertical intervals. Give each plane its own
+         * independent pair of cap sectors instead; do not alter heights. */
+        for(j=0;j<g->np;j++)
+            if(g->p[j].h<=g->mins||g->p[j].h>=g->maxs||(j&&g->p[j].h==g->p[j-1].h))
+                g->independent=1;
     }
 }
 /* FS2 authoring uses direct source-lump indices. No gameplay tags, group IDs,
@@ -192,6 +210,8 @@ static void init_fs2(void) {
     ctx->refs=checked((size_t)ctx->oldsecs*sizeof(SurfaceSet));
     ctx->volumes=checked((size_t)ctx->oldsecs*sizeof(VolumeSet));
     ctx->volume_edge=checked((size_t)ctx->oldlines);
+    ctx->mixed_band=checked((size_t)ctx->oldlines);
+    ctx->groups=checked((size_t)ctx->oldsecs*sizeof(Group));
     ctx->parent=checked((size_t)ctx->oldsecs*sizeof(int));
     ctx->source_to_line=checked((size_t)ctx->origlines*sizeof(int));
     ctx->wallhead=checked((size_t)ctx->oldlines*sizeof(int));
@@ -226,6 +246,7 @@ static int volume_cmp(const void *a,const void *b) {
 static int has_volume(int sector,int donor) {
     int i;
     if(sector<0)return 0;
+    if(sector>=ctx->oldsecs)fail("invalid physical sector reference");
     for(i=0;i<ctx->volumes[sector].n;i++)
         if(ctx->volumes[sector].v[i].donor==donor)return 1;
     return 0;
@@ -258,20 +279,17 @@ static void parse_fs2(lump_t *l) {
             }
             ref=(SurfaceRef){b,which};r=&ctx->refs[a];
             for(j=0;j<r->n;j++)if(!refcmp(&r->ref[j],&ref))fail("duplicate surface relationship");
-            if(r->n==MAX_PLANES)fail("too many surfaces on one receptor");
+            r->ref=grow_refs(r->ref,&r->capacity,r->n,sizeof(*r->ref));
             r->ref[r->n++]=ref;
         }else if(!strcmp(w[0],"volume")){
-            VolumeSet *r;raw_sector_t source,receiver;
+            VolumeSet *r;raw_sector_t source;
             if(n!=3)fail("volume requires receptor and donor sector indices");
             a=source_number(w[1],ctx->origsecs);b=source_number(w[2],ctx->origsecs);
             if(a==b)fail("a sector cannot receive its own volume");
             r=&ctx->volumes[a];
             if(has_volume(a,b))fail("duplicate volume relationship");
-            if(r->n==MAX_PLANES)fail("too many volumes on one receptor");
-            source=ctx->author_secs[b];receiver=ctx->author_secs[a];
-            if(source.floor_h>=source.ceil_h||source.floor_h<=receiver.floor_h||
-                source.ceil_h>=receiver.ceil_h)
-                fail("volume must have positive thickness and lie strictly inside the receptor's physical heights");
+            r->v=grow_refs(r->v,&r->capacity,r->n,sizeof(*r->v));
+            source=ctx->author_secs[b];
             r->v[r->n++]=(Volume){b,source.floor_h,source.ceil_h,-1,-1};
             ctx->nvolumes++;
         }else if(!strcmp(w[0],"wall")){
@@ -283,7 +301,7 @@ static void parse_fs2(lump_t *l) {
             if(rc<0||ctx->source_to_line[b]<0)fail("referenced linedef was pruned (zero length)");
             for(k=ctx->wallhead[rc];k>=0;k=AT(ctx->wallrefs,WallRef,k).next)
                 if(AT(ctx->wallrefs,WallRef,k).donor==b)fail("duplicate wall relationship");
-            ref=(WallRef){rc,b,ctx->wallhead[rc],0};
+            ref=(WallRef){rc,b,ctx->wallhead[rc],0,0};
             ctx->wallhead[rc]=append(&ctx->wallrefs,&ref);
         }else fail("unknown FS2 directive");
     }
@@ -298,18 +316,9 @@ static void parse_fs2(lump_t *l) {
         VolumeSet *r=&ctx->volumes[i];
         qsort(r->v,r->n,sizeof(Volume),volume_cmp);
         for(j=0;j<r->n;j++){
-            int k;
             Volume v=r->v[j];
             if(is_receptor(v.donor))
                 fail("volume donor must not also be a receptor");
-            if(j&&r->v[j-1].hi>=v.lo)
-                fail("overlapping or touching volumes on one receptor");
-            for(k=0;k<ctx->refs[i].n;k++){
-                SurfaceRef ref=ctx->refs[i].ref[k];raw_sector_t d=ctx->author_secs[ref.donor];
-                int z=ref.ceiling?d.ceil_h:d.floor_h;
-                if(z==v.lo||z==v.hi)
-                    fail("a false plane cannot coincide with a volume cap");
-            }
         }
     }
     /* Connect neighboring receptors which request the identical donor set.
@@ -319,21 +328,21 @@ static void parse_fs2(lump_t *l) {
         a=sideowner(l,0);b=sideowner(l,1);
         if(a<0||b<0)continue;
         if(a>=ctx->oldsecs||b>=ctx->oldsecs)fail("invalid physical sector reference");
-        if(ctx->refs[a].n&&ctx->refs[b].n){
-            if(!same_refs(&ctx->refs[a],&ctx->refs[b]))
-                fail("adjacent receptors have different surface lists; current renderer needs a common stack");
+        if(ctx->refs[a].n&&ctx->refs[b].n&&same_refs(&ctx->refs[a],&ctx->refs[b]))
             fs_connect_components(a,b);
-        }
     }
     for(i=0;i<ctx->oldsecs;i++)if(ctx->refs[i].n){
         Group *g;raw_sector_t s=AT(ctx->sec,raw_sector_t,i);
         a=component(i);
         if(ctx->membership[a]<0){
             SurfaceSet *r=&ctx->refs[a];
-            if(ctx->ng==MAX_GROUPS)fail("too many connected surface components");
             ctx->membership[a]=ctx->ng++;
             g=&ctx->groups[ctx->membership[a]];
             g->mins=32767;g->maxs=-32768;g->template=-1;g->np=r->n;
+            g->p=checked((size_t)g->np*sizeof(*g->p));
+            g->surfaces=checked((size_t)(g->np+1)*sizeof(*g->surfaces));
+            g->walls=checked((size_t)g->np*sizeof(*g->walls));
+            g->order=checked((size_t)(2*g->np+1)*sizeof(*g->order));
             for(j=0;j<r->n;j++){
                 SurfaceRef ref=r->ref[j];
                 raw_sector_t s=ctx->author_secs[ref.donor];
@@ -342,10 +351,72 @@ static void parse_fs2(lump_t *l) {
         }
         ctx->membership[i]=ctx->membership[a];
         g=&ctx->groups[ctx->membership[i]];
-        if(s.floor_h<g->mins){g->mins=s.floor_h;g->template=i;}
+        if(g->template<0||s.floor_h<g->mins){g->mins=s.floor_h;g->template=i;}
         if(s.ceil_h>g->maxs)g->maxs=s.ceil_h;
     }
     if(!ctx->ng&&!ctx->wallrefs.n&&!ctx->nvolumes)fail("FS2 requires at least one surface, volume or wall relationship");
+}
+static int minheight(int a,int b){return a<b?a:b;}
+static int maxheight(int a,int b){return a>b?a:b;}
+static int visible_texture(int tex){return tex!=BLANK&&tex!=NONE;}
+/* Decide whether a side's source sector actually supplies an adjacent
+ * volume, or is a legacy equal-range companion control. Prefer identity
+ * over heights, so intersecting volumes do not steal each other's walls. */
+static int volume_material(int li,int donor) {
+    raw_linedef_t l=AT(ctx->line,raw_linedef_t,li);
+    return has_volume(sideowner(l,0),donor)||has_volume(sideowner(l,1),donor);
+}
+static int donor_side(int k,int flip,raw_sidedef_t *style) {
+    WallRef r=AT(ctx->wallrefs,WallRef,k);
+    raw_linedef_t l=ctx->author_lines[r.donor];
+    int si=flip?l.sidedef2:l.sidedef1;
+    if(si==NIL)return 0;
+    if(si>=ctx->origsides)fail("invalid wall donor sidedef");
+    *style=ctx->author_sides[si];
+    if(style->sector>=ctx->origsecs)fail("invalid wall donor sector");
+    return 1;
+}
+/* New DB64 Classic standalone bands use the middle slot. Legacy donated
+ * wall styles use upper/lower slots. A real cap-owned control can use both.
+ * Do not let standalone middle-only bands replace an entire native span. */
+static int explicit_band(int li,raw_sidedef_t s) {
+    return !volume_material(li,s.sector)&&visible_texture(s.mid_index)&&
+        !visible_texture(s.lower_index)&&!visible_texture(s.upper_index);
+}
+static void find_mixed_bands(void) {
+    int i,flip,k;
+    for(i=0;i<ctx->oldlines;i++){
+        raw_linedef_t l=AT(ctx->line,raw_linedef_t,i);
+        int a=sideowner(l,0),b=sideowner(l,1);
+        if(a>=ctx->oldsecs||b>=ctx->oldsecs)fail("invalid physical sector reference");
+        int mixed=(a>=0&&(ctx->membership[a]>=0||ctx->volumes[a].n))||
+                  (b>=0&&(ctx->membership[b]>=0||ctx->volumes[b].n));
+        if(!mixed)continue;
+        for(flip=0;flip<2;flip++){
+            int own=flip?b:a;
+            if(own<0)continue;
+            for(k=ctx->wallhead[i];k>=0;k=AT(ctx->wallrefs,WallRef,k).next){
+                raw_sidedef_t sd;raw_sector_t room,range;
+                if(!donor_side(k,flip,&sd)||!explicit_band(i,sd))continue;
+                /* A companion paired donor can have the same range as an
+                 * adjacent volume but a distinct control sector identity:
+                 * preserve the legacy path in that ambiguous case. */
+                int q,match=0;
+                range=ctx->author_secs[sd.sector];
+                for(q=0;q<2;q++){
+                    int o=q?b:a,j;
+                    if(o<0)continue;
+                    for(j=0;j<ctx->volumes[o].n;j++){
+                        Volume v=ctx->volumes[o].v[j];
+                        if(v.lo==range.floor_h&&v.hi==range.ceil_h)match=1;
+                    }
+                }
+                room=AT(ctx->sec,raw_sector_t,own);
+                if(!match&&maxheight(range.floor_h,room.floor_h)<minheight(range.ceil_h,room.ceil_h))
+                    ctx->mixed_band[i]=1;
+            }
+        }
+    }
 }
 /* Front matches front; back matches back. Source-sector vertical extent
    selects the existing render wall band. Do not stretch a partial interval
@@ -363,14 +434,15 @@ static raw_sidedef_t wall_style(int line,int flip,int lo,int hi,raw_sidedef_t fa
         s=ctx->author_sides[side];
         if(s.sector>=ctx->origsecs)fail("wall donor has invalid sector");
         range=ctx->author_secs[s.sector];
+        if(volume_material(line,s.sector)||explicit_band(line,s))continue;
         if(range.floor_h>=range.ceil_h||range.floor_h>=hi||range.ceil_h<=lo)continue;
-        if(range.floor_h>lo||range.ceil_h<hi)
-            fail("wall donor only partially covers a render band; split at a surface height");
-        if(chosen>=0)fail("multiple wall donors cover the same side and height band");
+        /* Partial and additional donors can become independent bands;
+         * the most recently authored full-span donation sets the base. */
+        if(range.floor_h>lo||range.ceil_h<hi||chosen>=0)continue;
         chosen=i;
         style.x_offset=s.x_offset;style.y_offset=s.y_offset;
         style.upper_index=s.upper_index;style.lower_index=s.lower_index;
-        r->used=1;
+        r->used=1;r->handled|=1u<<flip;
     }
     return style;
 }
@@ -442,41 +514,139 @@ static void addwall(int li,int side,int owner,int back,raw_sidedef_t s,int noocc
     w.owner=owner;w.source=li;w.side=side;w.standalone=0;w.covered=0;w.covered_length=0;
     append(&ctx->walls,&w);
 }
-/* Each exterior side must be supplied by an explicit, correctly oriented
- * Surface Linedef. An interior is optional. The range is exact so the
- * cap and side endpoints agree, with no ambiguous clipping or overlap.
- * Blank / absent donor sides are never synthesized from the other side. */
-static int volume_style(int li,int flip,Volume v,raw_sidedef_t *style) {
-    int k,chosen=-1;
-    for(k=ctx->wallhead[li];k>=0;k=AT(ctx->wallrefs,WallRef,k).next){
-        WallRef *r=&AT(ctx->wallrefs,WallRef,k);
-        raw_linedef_t source=ctx->author_lines[r->donor];
-        int si=flip?source.sidedef2:source.sidedef1;
-        raw_sidedef_t sd;raw_sector_t range;
-        if(si==NIL)continue;
-        if(si>=ctx->origsides)fail("invalid volume wall donor sidedef");
-        sd=ctx->author_sides[si];
-        if(sd.sector>=ctx->origsecs)fail("invalid volume wall donor sector");
-        range=ctx->author_secs[sd.sector];
-        if(range.floor_h>=range.ceil_h||range.floor_h>=v.hi||range.ceil_h<=v.lo)continue;
-        if(sd.lower_index==BLANK||sd.lower_index==NONE)sd.lower_index=sd.mid_index;
-        if(sd.lower_index==BLANK||sd.lower_index==NONE){
-            if(range.floor_h==v.lo&&range.ceil_h==v.hi)r->used=1;
-            continue; /* explicitly blank faces are valid */
-        }
-        if(range.floor_h!=v.lo||range.ceil_h!=v.hi)
-            fail("volume wall donor heights must match its cap heights");
-        if(chosen>=0)fail("multiple wall donors match the same volume side");
-        sd.upper_index=BLANK;*style=sd;chosen=k;
+/* A render-only lower wall piece. The receiving room is physical; the
+ * vertical limits and style are donated. */
+static void add_band(int li,int flip,int lo,int hi,int ceiling,raw_sidedef_t style) {
+    int lower,upper;
+    if(lo>=hi)return;
+    lower=sector(style.sector,lo,ceiling,BLANK,BLANK);
+    upper=sector(style.sector,hi,ceiling,BLANK,BLANK);
+    style.upper_index=BLANK;
+    addwall(li,flip,lower,upper,style,1);
+    AT(ctx->walls,Wall,ctx->walls.n-1).standalone=1;
+}
+/* Do not rewrite the physical line used by collision or map actions.
+ * Its rendering alias preserves sector ownership, but a replaced texture
+ * is blanked and the alias does not prematurely occlude the render bands. */
+static void blank_physical_slot(int li,int flip,int slot) {
+    raw_linedef_t l=AT(ctx->line,raw_linedef_t,li);
+    int alias=ctx->physical_alias[li],si;
+    raw_sidedef_t sd;
+    if(alias>=0)l=AT(ctx->line,raw_linedef_t,alias);
+    si=flip?l.sidedef2:l.sidedef1;
+    if(si==NIL)return;
+    sd=AT(ctx->side,raw_sidedef_t,si);
+    if(slot==0)sd.mid_index=BLANK;
+    else if(slot==1)sd.lower_index=BLANK;
+    else sd.upper_index=BLANK;
+    si=append(&ctx->side,&sd);
+    if(flip)l.sidedef2=si;else l.sidedef1=si;
+    l.flags|=LINEFLAG_NO_OCCLUSION;
+    l.textureflags|=LINEFLAG_NO_BLOCKMAP;
+    l.type=l.usetype=l.tag=0;
+    if(alias>=0)AT(ctx->line,raw_linedef_t,alias)=l;
+    else ctx->physical_alias[li]=append(&ctx->line,&l);
+}
+/* Preserve native solid-wall areas not replaced by a donation. The
+ * ordinary line remains unchanged; only overlapping solid spans are
+ * transferred to independent render pieces. */
+static void native_span(int li,int flip,int lo,int hi,int ceiling,int slot,
+                        raw_sidedef_t original,int first,int last,int force) {
+    int j,z,overlap=force,tex;
+    if(lo>=hi)return;
+    tex=slot==0?original.mid_index:slot==1?original.lower_index:original.upper_index;
+    if(tex==BLANK||tex==NONE)return;
+    for(j=first;j<last;j++){
+        Wall w=AT(ctx->walls,Wall,j);
+        raw_linedef_t l=AT(ctx->line,raw_linedef_t,w.line);
+        int bot=sideowner(l,0),top=sideowner(l,1);
+        if(AT(ctx->sec,raw_sector_t,bot).floor_h<hi&&
+           AT(ctx->sec,raw_sector_t,top).floor_h>lo){overlap=1;break;}
     }
-    if(chosen>=0){
-        AT(ctx->wallrefs,WallRef,chosen).used=1;
-        return 1;
+    if(!overlap)return;
+    blank_physical_slot(li,flip,slot);
+    for(z=lo;z<hi;){
+        int next=hi,covered=0;
+        for(j=first;j<last;j++){
+            Wall w=AT(ctx->walls,Wall,j);
+            raw_linedef_t l=AT(ctx->line,raw_linedef_t,w.line);
+            int a=AT(ctx->sec,raw_sector_t,sideowner(l,0)).floor_h;
+            int b=AT(ctx->sec,raw_sector_t,sideowner(l,1)).floor_h;
+            if(a<=z&&b>z){covered=1;if(b<next)next=b;}
+            else if(a>z&&a<next)next=a;
+        }
+        if(!covered){
+            raw_sidedef_t style=original;
+            style.lower_index=tex;
+            /* For default top-pegged source textures, continue their
+             * coordinates across gaps. Other pegging remains experimental. */
+            style.y_offset=(uint16_t)((int)original.y_offset+hi-next);
+            add_band(li,flip,z,next,ceiling,style);
+        }
+        z=next;
+    }
+}
+/* A volume cap touching a solid boundary needs the same independent wall
+ * rendering order that fixed false planes on single-sided room walls. */
+static void volume_solid_wall(int li,int flip,int owner) {
+    raw_linedef_t l=AT(ctx->line,raw_linedef_t,li);
+    int si=flip?l.sidedef2:l.sidedef1,local;
+    raw_sidedef_t side=AT(ctx->side,raw_sidedef_t,si);
+    raw_sector_t room=AT(ctx->sec,raw_sector_t,owner);
+    Wall w={0};
+    if(ctx->physical_alias[li]>=0||side.mid_index==BLANK||side.mid_index==NONE)return;
+    local=sector(owner,room.floor_h,room.ceil_h,BLANK,BLANK);
+    l.start=flip?l.end:l.start;
+    l.end=flip?AT(ctx->line,raw_linedef_t,li).start:l.end;
+    l.flags&=~LINEFLAG_TWO_SIDED;
+    l.textureflags|=LINEFLAG_NO_BLOCKMAP;
+    l.type=l.usetype=l.tag=0;
+    side.sector=local;l.sidedef1=append(&ctx->side,&side);l.sidedef2=NIL;
+    w.line=append(&ctx->line,&l);w.owner=local;w.source=li;w.side=flip;w.standalone=1;
+    append(&ctx->walls,&w);
+    blank_physical_slot(li,flip,0);
+}
+/* A volume can have independently styled inside/exterior faces. Blank
+ * or absent donor sides are valid. An unrelated overlapping donor is
+ * a separate band, not a reason to invalidate this volume. */
+static int volume_style(int li,int flip,Volume v,raw_sidedef_t *style) {
+    int k,pass;
+    /* First match the actual cap donor. On older two-control outlines,
+     * the other side can have a different sector at the same heights. */
+    for(pass=0;pass<2;pass++){
+        int found=0,chosen=-1;
+        for(k=ctx->wallhead[li];k>=0;k=AT(ctx->wallrefs,WallRef,k).next){
+            WallRef *r=&AT(ctx->wallrefs,WallRef,k);
+            raw_sidedef_t sd;raw_sector_t range;
+            if(!donor_side(k,flip,&sd))continue;
+            range=ctx->author_secs[sd.sector];
+            if(pass==0){if(sd.sector!=v.donor)continue;}
+            else {
+                if(volume_material(li,sd.sector)||range.floor_h!=v.lo||range.ceil_h!=v.hi)continue;
+                /* A companion side can only be consumed once. */
+                if(r->handled&(1u<<flip))continue;
+            }
+            if(v.lo>=v.hi){r->used=1;r->handled|=1u<<flip;continue;}
+            found=1;
+            if(!visible_texture(sd.lower_index))sd.lower_index=sd.mid_index;
+            if(!visible_texture(sd.lower_index)){
+                r->used=1;r->handled|=1u<<flip;
+                continue;
+            }
+            if(chosen>=0)continue; /* most recent matching cap-side style wins */
+            sd.upper_index=BLANK;*style=sd;chosen=k;
+        }
+        if(chosen>=0){
+            WallRef *r=&AT(ctx->wallrefs,WallRef,chosen);
+            r->used=1;r->handled|=1u<<flip;
+            return 1;
+        }
+        if(found)return 0;
     }
     return 0;
 }
 static void make_volumes(void) {
-    int i,j,k,flip;
+    int i,j,flip;
     if(!ctx->nvolumes)return;
     /* All cap sectors are allocated first so the outside wall can use the
        actual top cap sector as its back owner, just like the tested cube. */
@@ -488,9 +658,9 @@ static void make_volumes(void) {
             raw_sector_t donor=ctx->author_secs[v->donor];
             /* Even a blank top is needed as the height reference of wall
                bands, but a blank cap does not need a visible BSP leaf. */
-            v->top=surface_floor_sector(v->donor,v->hi,room.ceil_h,
+            v->top=surface_floor_sector(v->donor,v->hi,maxheight(room.ceil_h,v->hi),
                 donor.floor_index==NONE?BLANK:donor.floor_index,BLANK);
-            v->bottom=sector(v->donor,room.floor_h,v->lo,BLANK,
+            v->bottom=sector(v->donor,minheight(room.floor_h,v->lo),v->lo,BLANK,
                 donor.ceiling_index==NONE?BLANK:donor.ceiling_index);
         }
     }
@@ -511,42 +681,47 @@ static void make_volumes(void) {
                 raw_sidedef_t sd;
                 int low;
                 if(has_volume(outside,v.donor))continue; /* no shared internal wall */
-                if(outside<0||!(l.flags&LINEFLAG_TWO_SIDED))
-                    fail("volume perimeter must have a two-sided receptor line");
+                if(outside<0){
+                    /* Nothing on the void side to render. Keep the real
+                       wall and the volume caps, without an exterior band. */
+                    if(!ctx->mixed_band[i])volume_solid_wall(i,flip,inside);
+                    continue;
+                }
+                if(!(l.flags&LINEFLAG_TWO_SIDED))
+                    fail("volume receptor has two sidedefs but lacks the two-sided flag");
                 other=AT(ctx->sec,raw_sector_t,outside);
-                if(room.floor_h!=other.floor_h||room.ceil_h!=other.ceil_h||
-                    ctx->membership[inside]!=ctx->membership[outside])
-                    fail("volume perimeter needs equal physical heights and the same false-plane stack on both sides");
-                /* Different adjacent slabs may be vertically separated,
-                   but can't overlap and expose contradictory coplanar walls. */
-                for(k=0;k<ctx->volumes[outside].n;k++){
-                    Volume w=ctx->volumes[outside].v[k];
-                    if(w.lo<v.hi&&w.hi>v.lo)fail("different adjacent volumes overlap");
-                }
-                for(k=0;k<2;k++){
-                    int side=k?l.sidedef2:l.sidedef1;
-                    raw_sidedef_t receiver=AT(ctx->side,raw_sidedef_t,side);
-                    if(receiver.mid_index!=BLANK&&receiver.mid_index!=NONE)
-                        fail("volume perimeter requires blank physical middle textures");
-                }
                 ctx->volume_edge[i]=1;
                 if(volume_style(i,1-flip,v,&sd)){
-                    low=sector(sd.sector,v.lo,other.ceil_h,BLANK,BLANK);
-                    addwall(i,1-flip,low,v.top,sd,1);
-                    AT(ctx->walls,Wall,ctx->walls.n-1).standalone=1;
+                    int lo=v.lo>other.floor_h?v.lo:other.floor_h;
+                    int hi=v.hi<other.ceil_h?v.hi:other.ceil_h;
+                    if(lo<hi){
+                        int top=v.top;
+                        if(hi!=v.hi)top=sector(sd.sector,hi,other.ceil_h,BLANK,BLANK);
+                        low=sector(sd.sector,lo,other.ceil_h,BLANK,BLANK);
+                        sd.y_offset=(uint16_t)((int)sd.y_offset+v.hi-hi);
+                        addwall(i,1-flip,low,top,sd,1);
+                        AT(ctx->walls,Wall,ctx->walls.n-1).standalone=1;
+                    }
                 }
                 /* Respect an explicitly linked interior side; a one-sided
                    donor instead leaves the inside faces invisible. */
                 if(volume_style(i,flip,v,&sd)){
-                    low=sector(sd.sector,v.lo,room.ceil_h,BLANK,BLANK);
-                    addwall(i,flip,low,v.top,sd,1);
-                    AT(ctx->walls,Wall,ctx->walls.n-1).standalone=1;
+                    int lo=maxheight(v.lo,room.floor_h),hi=minheight(v.hi,room.ceil_h);
+                    if(lo<hi){
+                        int top=v.top;
+                        if(hi!=v.hi)top=sector(sd.sector,hi,room.ceil_h,BLANK,BLANK);
+                        low=sector(sd.sector,lo,room.ceil_h,BLANK,BLANK);
+                        sd.y_offset=(uint16_t)((int)sd.y_offset+v.hi-hi);
+                        addwall(i,flip,low,top,sd,1);
+                        AT(ctx->walls,Wall,ctx->walls.n-1).standalone=1;
+                    }
                 }
             }
         }
     }
 }
-/* A wall outside a false-plane group is a standalone trimmed wall.
+/* A wall not consumed by a cap or legacy wall-style donation can be a
+ * standalone trimmed wall, also along an enhanced receptor boundary.
  * Both boundary flats are blank. A lower-wall seg from the visible
  * side spans the source side sector's actual floor-to-ceiling heights.
  * This is the same lower-wall construction as the tested wall-only lab;
@@ -555,53 +730,50 @@ static void make_volumes(void) {
 static void make_bands(void) {
     int i,flip,k;
     if(!ctx->wallhead)return;
-    for(i=0;i<ctx->oldlines;i++)if(ctx->wallhead[i]>=0&&!ctx->volume_edge[i]){
+    for(i=0;i<ctx->oldlines;i++)if(ctx->wallhead[i]>=0){
         raw_linedef_t l=AT(ctx->line,raw_linedef_t,i);
         int f=sideowner(l,0),b=sideowner(l,1);
-        raw_sector_t front,back;
         if(f>=ctx->oldsecs||b>=ctx->oldsecs)fail("invalid receptor sector");
-        if((f>=0&&ctx->membership[f]>=0)||(b>=0&&ctx->membership[b]>=0))continue;
-        if(f<0||b<0)fail("standalone trimmed wall requires a two-sided receptor");
-        if(!(l.flags&LINEFLAG_TWO_SIDED))fail("standalone receptor must have the two-sided flag");
-        front=AT(ctx->sec,raw_sector_t,f);back=AT(ctx->sec,raw_sector_t,b);
-        if(front.floor_h!=back.floor_h||front.ceil_h!=back.ceil_h)
-            fail("standalone trimmed wall needs equal physical floor and ceiling on both sides");
+        if(f>=0&&b>=0&&!(l.flags&LINEFLAG_TWO_SIDED))fail("receptor has two sidedefs but lacks the two-sided flag");
         for(flip=0;flip<2;flip++){
-            raw_sidedef_t receiver=AT(ctx->side,raw_sidedef_t,flip?l.sidedef2:l.sidedef1);
-            if(receiver.mid_index!=BLANK&&receiver.mid_index!=NONE)
-                fail("standalone trimmed wall receptor must have a blank middle texture");
+            int own=flip?b:f,opp=flip?f:b,first=ctx->walls.n,last;
+            raw_sidedef_t receiver;
+            raw_sector_t room;
+            if(own<0)continue;
+            room=AT(ctx->sec,raw_sector_t,own);
+            receiver=AT(ctx->side,raw_sidedef_t,flip?l.sidedef2:l.sidedef1);
             for(k=ctx->wallhead[i];k>=0;k=AT(ctx->wallrefs,WallRef,k).next){
                 WallRef *r=&AT(ctx->wallrefs,WallRef,k);
                 raw_linedef_t source=ctx->author_lines[r->donor];
-                int si=flip?source.sidedef2:source.sidedef1,lower,upper,j;
+                int si=flip?source.sidedef2:source.sidedef1,lo,hi;
                 raw_sidedef_t style;raw_sector_t range;
-                if(si==NIL)continue; /* never substitute the opposite side */
+                if(si==NIL)continue;
+                if(r->handled&(1u<<flip))continue;
                 if(si>=ctx->origsides)fail("invalid standalone wall donor sidedef");
                 style=ctx->author_sides[si];
                 if(style.sector>=ctx->origsecs)fail("invalid standalone wall donor sector");
                 range=ctx->author_secs[style.sector];
-                if(range.floor_h>=range.ceil_h)continue; /* an empty band */
-                if(range.floor_h<front.floor_h||range.ceil_h>front.ceil_h)
-                    fail("standalone wall donor heights must be inside physical room");
+                if(volume_material(i,style.sector))continue;
+                /* Clip to the visible room on this side, not to the
+                   shared opening. A band can decorate a solid wall, too. */
+                lo=range.floor_h>room.floor_h?range.floor_h:room.floor_h;
+                hi=range.ceil_h<room.ceil_h?range.ceil_h:room.ceil_h;
                 if(style.lower_index==BLANK||style.lower_index==NONE)
                     style.lower_index=style.mid_index;
-                if(style.lower_index==BLANK||style.lower_index==NONE)continue;
-                for(j=0;j<ctx->walls.n;j++){
-                    Wall w=AT(ctx->walls,Wall,j);
-                    if(w.standalone&&w.source==i&&w.side==flip){
-                        raw_linedef_t wl=AT(ctx->line,raw_linedef_t,w.line);
-                        int bot=sideowner(wl,0),top=sideowner(wl,1);
-                        if(AT(ctx->sec,raw_sector_t,bot).floor_h<range.ceil_h&&
-                           AT(ctx->sec,raw_sector_t,top).floor_h>range.floor_h)
-                            fail("overlapping standalone wall bands on same side");
-                    }
-                }
-                lower=sector(style.sector,range.floor_h,front.ceil_h,BLANK,BLANK);
-                upper=sector(style.sector,range.ceil_h,front.ceil_h,BLANK,BLANK);
-                style.upper_index=BLANK;
-                addwall(i,flip,lower,upper,style,1);
-                AT(ctx->walls,Wall,ctx->walls.n-1).standalone=1;
                 r->used=1;
+                if(lo>=hi||style.lower_index==BLANK||style.lower_index==NONE)continue;
+                style.y_offset=(uint16_t)((int)style.y_offset+range.ceil_h-hi);
+                add_band(i,flip,lo,hi,room.ceil_h,style);
+            }
+            last=ctx->walls.n;
+            if(first==last&&!ctx->mixed_band[i])continue;
+            if(opp<0)native_span(i,flip,room.floor_h,room.ceil_h,room.ceil_h,0,receiver,first,last,ctx->mixed_band[i]);
+            else {
+                raw_sector_t other=AT(ctx->sec,raw_sector_t,opp);
+                int low=other.floor_h<room.ceil_h?other.floor_h:room.ceil_h;
+                int high=other.ceil_h>room.floor_h?other.ceil_h:room.floor_h;
+                native_span(i,flip,room.floor_h,low,room.ceil_h,1,receiver,first,last,ctx->mixed_band[i]);
+                native_span(i,flip,high,room.ceil_h,room.ceil_h,2,receiver,first,last,ctx->mixed_band[i]);
             }
         }
     }
@@ -621,6 +793,16 @@ static void make_donors(void) {
     for(i=0;i<ctx->ng;i++){
         Group *g=&ctx->groups[i];Plane *p=g->p;int n=g->np;
         raw_sector_t template=AT(ctx->sec,raw_sector_t,g->template);
+        if(g->independent){
+            g->bottomwall=-1;
+            for(j=0;j<n;j++){
+                int h=p[j].h;
+                int top=surface_floor_sector(p[j].light,h,maxheight(h,g->maxs),p[j].top,BLANK);
+                int bottom=sector(p[j].light,minheight(h,g->mins),h,BLANK,p[j].bottom);
+                g->order[g->no++]=top;g->order[g->no++]=bottom;
+            }
+            continue;
+        }
         g->surfaces[0]=surface_floor_sector(p[0].light,p[0].h,g->maxs,p[0].top,template.ceiling_index);
         for(j=1;j<n;j++)g->surfaces[j]=surface_floor_sector(p[j].light,p[j].h,p[j-1].h,p[j].top,p[j-1].bottom);
         g->surfaces[n]=sector(p[n-1].light,g->mins,p[n-1].h,BLANK,p[n-1].bottom);
@@ -646,6 +828,7 @@ static void make_donors(void) {
     for(i=0;i<ctx->oldlines;i++){
         raw_linedef_t l=AT(ctx->line,raw_linedef_t,i);
         int owners[2]={sideowner(l,0),sideowner(l,1)};
+        if(ctx->mixed_band[i])continue; /* native fills plus independent bands */
         for(s=0;s<2;s++){
             int f=owners[s],b=owners[1-s],si=s?l.sidedef2:l.sidedef1,gi;
             raw_sector_t fs,bs;raw_sidedef_t side,clone;Group *g;
@@ -699,12 +882,12 @@ static void make_donors(void) {
                 continue;
             } else {
                 bs=AT(ctx->sec,raw_sector_t,b);
-                if(ctx->membership[b]>=0&&ctx->membership[b]!=gi)
-                    fail("adjacent sectors must share the same false-surface stack");
+                /* Different groups use their own independent plane leaves;
+                 * match physical wall heights, not the neighbor's stack. */
                 /* Preserve the previously verified recessed-boundary ordering.
                    For open boundaries and other physical height differences use
                    the independent-wall route already used for internal steps. */
-                if(ctx->membership[b]==gi||
+                if(ctx->membership[b]>=0||g->independent||
                     bs.floor_h<g->p[0].h||bs.ceil_h<g->maxs||
                     fs.floor_h!=g->mins||fs.ceil_h!=g->maxs) {
                     int low=fs.floor_h<bs.floor_h,up=fs.ceil_h>bs.ceil_h;
@@ -715,8 +898,15 @@ static void make_donors(void) {
                         raw_sidedef_t lo=side,hi=side;
                         if(low)lo=wall_style(i,s,fs.floor_h,bs.floor_h,side);
                         if(up)hi=wall_style(i,s,bs.ceil_h,fs.ceil_h,side);
-                        if(low&&up&&(lo.x_offset!=hi.x_offset||lo.y_offset!=hi.y_offset))
-                            fail("upper and lower internal wall donations require matching offsets");
+                        if(low&&up&&(lo.x_offset!=hi.x_offset||lo.y_offset!=hi.y_offset)){
+                            /* Separate upper span with its own independent owner. */
+                            int upperOwner=sector(f,fs.floor_h,fs.ceil_h,BLANK,BLANK);
+                            hi.lower_index=BLANK;
+                            addwall(i,s,upperOwner,b,hi,1);
+                            AT(ctx->walls,Wall,ctx->walls.n-1).standalone=1;
+                            clone.upper_index=BLANK;
+                            up=0;
+                        }
                         side=low?lo:hi;
                         if(up)side.upper_index=hi.upper_index;
                     }
@@ -862,7 +1052,7 @@ static int has_wall_edge(const Poly *p,int owner,const int *edge) {
     return 0;
 }
 static int cell(const Poly *p,int old,int owner,Group *g) {
-    int edge[MAX_POLY],i,j,root,k,local=0;
+    int edge[MAX_POLY],i,j,root,k;
     raw_subsec_t src=ctx->oldss[old];
     for(i=0;i<p->n;i++){
         edge[i]=-1;
@@ -874,16 +1064,6 @@ static int cell(const Poly *p,int old,int owner,Group *g) {
             if(g->order[i]==g->bottomwall&&!has_wall_edge(p,g->bottomwall,edge))continue;
             k=emit_leaf(p,g->order[i],old,1,edge);
             root=node(ctx->split,0,0,256,k,root,p,p);
-        }
-        if(ctx->localowner[owner]>=0){
-            for(i=0;i<p->n&&!local;i++)if(edge[i]>=0){
-                raw_seg_t s=ctx->oldseg[edge[i]];
-                for(j=0;j<ctx->walls.n;j++){
-                    Wall w=AT(ctx->walls,Wall,j);
-                    if(w.owner==ctx->localowner[owner]&&w.source==s.linedef&&w.side==s.flip){local=1;break;}
-                }
-            }
-            if(local){k=emit_leaf(p,ctx->localowner[owner],old,1,edge);root=node(ctx->split,0,0,256,k,root,p,p);}
         }
     }
     /* Traverse caps before blanket false planes, high to low. Each cap
@@ -898,6 +1078,12 @@ static int cell(const Poly *p,int old,int owner,Group *g) {
             k=emit_leaf(p,v.top,old,1,edge);
             root=node(ctx->split,0,0,256,k,root,p,p);
         }
+    }
+    /* The local physical wall also borders any volume caps in this receptor.
+       Traverse it before ALL horizontal donors, not just the false-plane stack. */
+    if(g&&ctx->localowner[owner]>=0&&has_wall_edge(p,ctx->localowner[owner],edge)){
+        k=emit_leaf(p,ctx->localowner[owner],old,1,edge);
+        root=node(ctx->split,0,0,256,k,root,p,p);
     }
     if(ctx->bandhead){
         for(i=0;i<p->n;i++)if(edge[i]>=0){
@@ -1315,6 +1501,7 @@ static void compile(lump_t *meta) {
     for(i=0;i<32768;i++)ctx->anchor[i]=-1;
     parse_fs2(meta);
     validate_groups();
+    find_mixed_bands();
     for(i=0;i<ctx->oldverts;i++){
         Point p=point(i);
         unsigned slot=vertex_slot(AT(ctx->vert,raw_vertex_t,i));
@@ -1331,7 +1518,7 @@ static void compile(lump_t *meta) {
     make_donors();
     make_volumes();
     make_bands();
-    if(!ctx->ng&&!ctx->walls.n&&!ctx->nvolumes)fail("no visible standalone wall donation");
+    /* An invisible/empty wall donation is a harmless no-op, not invalid geometry. */
     for(i=0;i<ctx->wallrefs.n;i++){
         WallRef r=AT(ctx->wallrefs,WallRef,i);
         if(!r.used)PrintWarn("ENHANCED: wall relationship %d -> %d did not match any rendered side/band\n",
@@ -1411,8 +1598,17 @@ glbsp_ret_e FalseSurfaceBuild(void) {
     free(ctx->vert.p);free(ctx->line.p);free(ctx->side.p);free(ctx->sec.p);free(ctx->seg.p);free(ctx->ss.p);
     free(ctx->leaf.p);free(ctx->node.p);free(ctx->walls.p);free(ctx->leafpos);free(ctx->membership);
     free(ctx->physical_alias);free(ctx->anchor);free(ctx->localowner);free(ctx->solidback);free(ctx->meta);free(ctx->reject);
-    free(ctx->visited);free(ctx->vertexhash);free(ctx->refs);free(ctx->parent);
+    free(ctx->visited);free(ctx->vertexhash);
+    {int i;
+        if(ctx->refs)for(i=0;i<ctx->oldsecs;i++)free(ctx->refs[i].ref);
+        if(ctx->volumes)for(i=0;i<ctx->oldsecs;i++)free(ctx->volumes[i].v);
+        if(ctx->groups)for(i=0;i<ctx->ng;i++){
+            Group *g=&ctx->groups[i];
+            free(g->p);free(g->surfaces);free(g->walls);free(g->order);
+        }
+    }
+    free(ctx->groups);free(ctx->refs);free(ctx->parent);
     free(ctx->source_to_line);free(ctx->wallhead);free(ctx->wallrefs.p);
-    free(ctx->bandhead);free(ctx->bandnext);free(ctx->volumes);free(ctx->volume_edge);free(ctx);ctx=NULL;
+    free(ctx->bandhead);free(ctx->bandnext);free(ctx->volumes);free(ctx->volume_edge);free(ctx->mixed_band);free(ctx);ctx=NULL;
     return bad?GLBSP_E_BadArgs:GLBSP_E_OK;
 }
