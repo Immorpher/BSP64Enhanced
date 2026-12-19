@@ -33,6 +33,11 @@
 #define LEAF 32768
 #define MAX_RECORDS 65534
 
+/* Native Doom 64 sector flags: liquid is a floor-only render effect. */
+#define FS_LIQUID 0x0004u
+#define FS_SCROLL_FLOOR 0x0800u
+#define FS_SCROLL_CONTROL 0xf010u /* direction bits and fast scrolling */
+
 typedef struct { void *p; int n, cap, size, limit; } Vec;
 typedef struct { int h, top, bottom, light; } Plane;
 typedef struct {
@@ -403,6 +408,21 @@ static int sector(int templ,int f,int c,int ft,int ct) {
     s.special=0;s.tag=0;s.flag=0;
     return append(&ctx->sec,&s);
 }
+/* Only a visible donated floor can render the native two-layer liquid.
+ * Never put liquid flags on a blank helper floor, an underside, or an
+ * independent wall. Keep the physical source sector's gameplay flags
+ * and the recovery snapshot untouched. */
+static int surface_floor_sector(int donor,int f,int c,int ft,int ct) {
+    int owner=sector(donor,f,c,ft,ct);
+    unsigned flags=ctx->author_secs[donor].flag;
+    if(ft!=BLANK&&ft!=NONE&&(flags&FS_LIQUID)){
+        unsigned render=FS_LIQUID;
+        if(flags&FS_SCROLL_FLOOR)
+            render|=flags&(FS_SCROLL_FLOOR|FS_SCROLL_CONTROL);
+        AT(ctx->sec,raw_sector_t,owner).flag=render;
+    }
+    return owner;
+}
 static int newline(int a,int b,int front,int back,raw_sidedef_t s,int noocc) {
     raw_sidedef_t t={0,0,BLANK,BLANK,NONE,0};
     raw_linedef_t l={0};s.sector=front;t.sector=back;
@@ -465,7 +485,7 @@ static void make_volumes(void) {
         for(j=0;j<r->n;j++){
             Volume *v=&r->v[j];
             raw_sector_t donor=ctx->author_secs[v->donor];
-            v->top=sector(v->donor,v->hi,room.ceil_h,donor.floor_index,BLANK);
+            v->top=surface_floor_sector(v->donor,v->hi,room.ceil_h,donor.floor_index,BLANK);
             v->bottom=sector(v->donor,room.floor_h,v->lo,BLANK,donor.ceiling_index);
         }
     }
@@ -596,8 +616,8 @@ static void make_donors(void) {
     for(i=0;i<ctx->ng;i++){
         Group *g=&ctx->groups[i];Plane *p=g->p;int n=g->np;
         raw_sector_t template=AT(ctx->sec,raw_sector_t,g->template);
-        g->surfaces[0]=sector(p[0].light,p[0].h,g->maxs,p[0].top,template.ceiling_index);
-        for(j=1;j<n;j++)g->surfaces[j]=sector(p[j].light,p[j].h,p[j-1].h,p[j].top,p[j-1].bottom);
+        g->surfaces[0]=surface_floor_sector(p[0].light,p[0].h,g->maxs,p[0].top,template.ceiling_index);
+        for(j=1;j<n;j++)g->surfaces[j]=surface_floor_sector(p[j].light,p[j].h,p[j-1].h,p[j].top,p[j-1].bottom);
         g->surfaces[n]=sector(p[n-1].light,g->mins,p[n-1].h,BLANK,p[n-1].bottom);
         for(j=0;j<n-1;j++)g->walls[j]=sector(p[j].light,p[j+1].h,p[j].h,BLANK,BLANK);
         /* A single recessed plane could expose blocks of its submerged
