@@ -61,6 +61,7 @@ typedef struct {
     VolumeSet *volumes;
     unsigned char *volume_edge;
     int nvolumes;
+    int *physical_alias; /* original line -> blank physical BSP-only helper */
     int *source_to_line, *wallhead, *parent, *bandhead, *bandnext;
     int origlines, origsides, origsecs;
     const raw_linedef_t *author_lines;
@@ -271,9 +272,6 @@ static void parse_fs2(lump_t *l) {
             if(source.floor_h>=source.ceil_h||source.floor_h<=receiver.floor_h||
                 source.ceil_h>=receiver.ceil_h)
                 fail("volume must have positive thickness and lie strictly inside the receptor's physical heights");
-            if(source.floor_index==BLANK||source.floor_index==NONE||
-                source.ceiling_index==BLANK||source.ceiling_index==NONE)
-                fail("closed volume requires two nonblank cap textures");
             r->v[r->n++]=(Volume){b,source.floor_h,source.ceil_h,-1,-1};
             ctx->nvolumes++;
         }else if(!strcmp(w[0],"wall")){
@@ -461,10 +459,13 @@ static int volume_style(int li,int flip,Volume v,raw_sidedef_t *style) {
         if(sd.sector>=ctx->origsecs)fail("invalid volume wall donor sector");
         range=ctx->author_secs[sd.sector];
         if(range.floor_h>=range.ceil_h||range.floor_h>=v.hi||range.ceil_h<=v.lo)continue;
+        if(sd.lower_index==BLANK||sd.lower_index==NONE)sd.lower_index=sd.mid_index;
+        if(sd.lower_index==BLANK||sd.lower_index==NONE){
+            if(range.floor_h==v.lo&&range.ceil_h==v.hi)r->used=1;
+            continue; /* explicitly blank faces are valid */
+        }
         if(range.floor_h!=v.lo||range.ceil_h!=v.hi)
             fail("volume wall donor heights must match its cap heights");
-        if(sd.lower_index==BLANK||sd.lower_index==NONE)sd.lower_index=sd.mid_index;
-        if(sd.lower_index==BLANK||sd.lower_index==NONE)continue;
         if(chosen>=0)fail("multiple wall donors match the same volume side");
         sd.upper_index=BLANK;*style=sd;chosen=k;
     }
@@ -485,8 +486,12 @@ static void make_volumes(void) {
         for(j=0;j<r->n;j++){
             Volume *v=&r->v[j];
             raw_sector_t donor=ctx->author_secs[v->donor];
-            v->top=surface_floor_sector(v->donor,v->hi,room.ceil_h,donor.floor_index,BLANK);
-            v->bottom=sector(v->donor,room.floor_h,v->lo,BLANK,donor.ceiling_index);
+            /* Even a blank top is needed as the height reference of wall
+               bands, but a blank cap does not need a visible BSP leaf. */
+            v->top=surface_floor_sector(v->donor,v->hi,room.ceil_h,
+                donor.floor_index==NONE?BLANK:donor.floor_index,BLANK);
+            v->bottom=sector(v->donor,room.floor_h,v->lo,BLANK,
+                donor.ceiling_index==NONE?BLANK:donor.ceiling_index);
         }
     }
     for(i=0;i<ctx->oldlines;i++){
@@ -525,11 +530,11 @@ static void make_volumes(void) {
                         fail("volume perimeter requires blank physical middle textures");
                 }
                 ctx->volume_edge[i]=1;
-                if(!volume_style(i,1-flip,v,&sd))
-                    fail("closed volume is missing an exterior wall donor on its perimeter");
-                low=sector(sd.sector,v.lo,other.ceil_h,BLANK,BLANK);
-                addwall(i,1-flip,low,v.top,sd,1);
-                AT(ctx->walls,Wall,ctx->walls.n-1).standalone=1;
+                if(volume_style(i,1-flip,v,&sd)){
+                    low=sector(sd.sector,v.lo,other.ceil_h,BLANK,BLANK);
+                    addwall(i,1-flip,low,v.top,sd,1);
+                    AT(ctx->walls,Wall,ctx->walls.n-1).standalone=1;
+                }
                 /* Respect an explicitly linked interior side; a one-sided
                    donor instead leaves the inside faces invisible. */
                 if(volume_style(i,flip,v,&sd)){
@@ -650,19 +655,48 @@ static void make_donors(void) {
             fs=AT(ctx->sec,raw_sector_t,f);
             side=AT(ctx->side,raw_sidedef_t,si);clone=side;
             if(b<0) {
-                /* Draw a solid physical boundary as an independently owned
-                   full-height lower wall. The ordinary one-sided linedef
-                   still owns gameplay collision, sight and BSP lookup.
-                   Its middle texture is cloned/blanked, not the line itself.
-                   Use the same early leaf order as internal height changes. */
+                /* KEX-confirmed separate-wall approach (test 06).
+                   Keep the original linedef and sidedef in the physical
+                   BLOCKMAP. For rendering, its grid-cell SEGs refer to a
+                   coincident blank one-sided alias with NO_OCCLUSION and the
+                   same physical sector. A separate textured one-sided wall
+                   in the early independent leaf retains ordinary occlusion
+                   and the original middle texture, flags and offsets.
+                   The physical alias still has a one-sided boundary for
+                   sight; neither generated line is in the BLOCKMAP. */
                 if(fs.floor_h>=fs.ceil_h||side.mid_index==BLANK||side.mid_index==NONE)continue;
                 k=ctx->localowner[f];
                 if(k<0)k=ctx->localowner[f]=sector(f,fs.floor_h,fs.ceil_h,BLANK,BLANK);
+                /* Keep the otherwise unused placeholder sector from the
+                   tested 06 layout so its known-good baked output stays
+                   identical; the visible wall is genuinely one-sided. */
                 if(ctx->solidback[f]<0)
                     ctx->solidback[f]=sector(f,fs.ceil_h,fs.ceil_h,BLANK,BLANK);
-                side.lower_index=side.mid_index;side.upper_index=BLANK;
-                addwall(i,s,k,ctx->solidback[f],side,1);
-                clone.mid_index=BLANK;
+                {
+                    raw_linedef_t render=l;
+                    raw_sidedef_t rs=AT(ctx->side,raw_sidedef_t,si);
+                    Wall w={0};
+                    render.start=s?l.end:l.start;render.end=s?l.start:l.end;
+                    render.flags &= ~LINEFLAG_TWO_SIDED;
+                    render.textureflags |= LINEFLAG_NO_BLOCKMAP;
+                    render.type=render.usetype=render.tag=0;
+                    rs.sector=k;render.sidedef1=append(&ctx->side,&rs);
+                    render.sidedef2=NIL;
+                    w.line=append(&ctx->line,&render);
+                    w.owner=k;w.source=i;w.side=s;append(&ctx->walls,&w);
+                }
+                {
+                    raw_linedef_t alias=l;
+                    raw_sidedef_t blank=clone;
+                    blank.mid_index=BLANK;
+                    alias.flags|=LINEFLAG_NO_OCCLUSION;
+                    alias.textureflags|=LINEFLAG_NO_BLOCKMAP;
+                    alias.type=alias.usetype=alias.tag=0;
+                    k=append(&ctx->side,&blank);
+                    if(s)alias.sidedef2=k;else alias.sidedef1=k;
+                    ctx->physical_alias[i]=append(&ctx->line,&alias);
+                }
+                continue;
             } else {
                 bs=AT(ctx->sec,raw_sector_t,b);
                 if(ctx->membership[b]>=0&&ctx->membership[b]!=gi)
@@ -778,7 +812,10 @@ static int emit_leaf(const Poly *p,int owner,int old,int donor,int *edge) {
         int a=vertex(p->p[i]),b=vertex(p->p[(i+1)%p->n]),si=NIL;
         if(edge[i]>=0){
             raw_seg_t s=ctx->oldseg[edge[i]];
-            if(!donor)si=seg(a,b,s.linedef,s.flip);
+            if(!donor) {
+                int physical=ctx->physical_alias[s.linedef];
+                si=seg(a,b,physical>=0?physical:s.linedef,s.flip);
+            }
             else for(j=0;j<ctx->walls.n;j++){
                 Wall *w=&AT(ctx->walls,Wall,j);
                 if(w->owner==owner&&w->source==s.linedef&&w->side==s.flip){
@@ -794,7 +831,15 @@ static int emit_leaf(const Poly *p,int owner,int old,int donor,int *edge) {
     }
     if(first==ctx->seg.n){
         if(donor)seg(ctx->anchor_v1,ctx->anchor_v2,anchor(owner),0);
-        else append(&ctx->seg,&ctx->oldseg[src.first]);
+        else {
+            raw_seg_t s=ctx->oldseg[src.first];
+            /* This interior cell has no true boundary edge. A borrowed
+               full-length wall SEG would incorrectly duplicate the original
+               occluder; use an ownership anchor instead. */
+            if(ctx->physical_alias[s.linedef]>=0)
+                seg(ctx->anchor_v1,ctx->anchor_v2,anchor(owner),0);
+            else append(&ctx->seg,&s);
+        }
     }
     out.first=first;out.num=ctx->seg.n-first;
     return LEAF|append(&ctx->ss,&out);
@@ -845,10 +890,14 @@ static int cell(const Poly *p,int old,int owner,Group *g) {
        polygon is emitted only in its own receptor's physical footprint. */
     for(i=0;i<ctx->volumes[owner].n;i++){
         Volume v=ctx->volumes[owner].v[i];
-        k=emit_leaf(p,v.bottom,old,1,edge);
-        root=node(ctx->split,0,0,256,k,root,p,p);
-        k=emit_leaf(p,v.top,old,1,edge);
-        root=node(ctx->split,0,0,256,k,root,p,p);
+        if(AT(ctx->sec,raw_sector_t,v.bottom).ceiling_index!=BLANK){
+            k=emit_leaf(p,v.bottom,old,1,edge);
+            root=node(ctx->split,0,0,256,k,root,p,p);
+        }
+        if(AT(ctx->sec,raw_sector_t,v.top).floor_index!=BLANK){
+            k=emit_leaf(p,v.top,old,1,edge);
+            root=node(ctx->split,0,0,256,k,root,p,p);
+        }
     }
     if(ctx->bandhead){
         for(i=0;i<p->n;i++)if(edge[i]>=0){
@@ -1034,6 +1083,116 @@ static glbsp_ret_e capture_recovery(void) {
     recovery_captured=1;
     return GLBSP_E_OK;
 }
+/* A closed all-self-referencing authoring outline otherwise gives the
+ * ordinary BSP degenerate, one-vertex leaves facing the void. Preserve
+ * its full original back sidedefs in BAKED 2; the actual off-map control
+ * room needs only an inward-facing solid perimeter. Normalize ONLY
+ * isolated simple cycles whose owner is a referenced donor, not a
+ * receptor. Wall donation still reads original[] (front/back unchanged).
+ * This runs once after capture, before the normal BSP trials. */
+static glbsp_ret_e normalize_control_outlines(lump_t *meta) {
+    lump_t *ll=FindLevelLump("LINEDEFS"), *sl=FindLevelLump("SIDEDEFS");
+    lump_t *vl=FindLevelLump("VERTEXES"), *sc=FindLevelLump("SECTORS");
+    raw_linedef_t *lines;
+    const raw_sidedef_t *sides;
+    const raw_vertex_t *verts;
+    int nl,ns,nv,nsec,i,j,changed=0;
+    int *mark=NULL,*head=NULL,*count=NULL,*degree=NULL,*a=NULL,*b=NULL;
+    char *copy=NULL,*line,*next;
+    glbsp_ret_e result=GLBSP_E_OK;
+    if(!ll||!sl||!vl||!sc||ll->length<0||sl->length<0||vl->length<0||sc->length<0||
+        ll->length%sizeof(raw_linedef_t)||sl->length%sizeof(raw_sidedef_t)||
+        vl->length%sizeof(raw_vertex_t)||sc->length%sizeof(raw_sector_t)||
+        meta->length<=0||!meta->data)return GLBSP_E_OK;
+    nl=ll->length/sizeof(raw_linedef_t);ns=sl->length/sizeof(raw_sidedef_t);
+    nv=vl->length/sizeof(raw_vertex_t);nsec=sc->length/sizeof(raw_sector_t);
+    if(nl>65535||ns>65535||nv>65535||nsec>32767)return GLBSP_E_OK;
+    lines=(raw_linedef_t*)ll->data;sides=(const raw_sidedef_t*)sl->data;verts=(const raw_vertex_t*)vl->data;
+    mark=calloc(nsec+1,sizeof(int));head=calloc(nsec+1,sizeof(int));
+    count=calloc(nsec+1,sizeof(int));degree=calloc(nv+1,sizeof(int));
+    a=calloc(nv+1,sizeof(int));b=calloc(nv+1,sizeof(int));
+    copy=malloc((size_t)meta->length+1);
+    if(!mark||!head||!count||!degree||!a||!b||!copy){
+        result=rec_error("out of memory checking donor outlines");goto done;
+    }
+    memcpy(copy,meta->data,meta->length);copy[meta->length]=0;
+    /* Metadata is fully validated later by parse_fs2. Here use bounded
+       token scans and checked indices only to identify candidate sectors. */
+    for(line=copy;line;line=next){
+        char command[16],receiver[32],donor[32],*end,*comment;
+        long r,d;
+        next=strchr(line,'\n');if(next)*next++=0;
+        comment=strchr(line,'#');if(comment)*comment=0;
+        if(sscanf(line,"%15s %31s %31s",command,receiver,donor)!=3)continue;
+        errno=0;r=strtol(receiver,&end,10);if(errno||*end||r<0)continue;
+        errno=0;d=strtol(donor,&end,10);if(errno||*end||d<0)continue;
+        if((!strcmp(command,"volume")||!strcmp(command,"surface"))&&r<nsec&&d<nsec){
+            mark[r]|=2;mark[d]|=1;
+        }else if(!strcmp(command,"wall")&&r<nl&&d<nl){
+            for(j=0;j<2;j++){
+                int si=j?lines[r].sidedef2:lines[r].sidedef1;
+                if(si<ns&&sides[si].sector<nsec)mark[sides[si].sector]|=2;
+                si=j?lines[d].sidedef2:lines[d].sidedef1;
+                if(si<ns&&sides[si].sector<nsec)mark[sides[si].sector]|=1;
+            }
+        }
+    }
+    for(i=0;i<nl;i++){
+        raw_linedef_t l=lines[i];
+        int f=l.sidedef1<ns?sides[l.sidedef1].sector:-1;
+        int back=l.sidedef2<ns?sides[l.sidedef2].sector:-1;
+        if(f>=nsec||back>=nsec||l.start>=nv||l.end>=nv)goto done;
+        if(f>=0&&f==back&&(l.flags&LINEFLAG_TWO_SIDED)&&l.start!=l.end){
+            count[f]++;head[f]=i;
+        }else{
+            if(f>=0)mark[f]|=4;
+            if(back>=0)mark[back]|=4;
+        }
+        for(j=0;j<2;j++){
+            int v=j?l.end:l.start;
+            if(degree[v]==0)a[v]=i;
+            else if(degree[v]==1)b[v]=i;
+            degree[v]++;
+        }
+    }
+    for(i=0;i<nsec;i++)if(mark[i]==1&&count[i]>=3){
+        int start=lines[head[i]].start,v=start,prev=-1,k,step,valid=1;
+        double area=0;
+        for(step=0;step<count[i];step++){
+            int nextv;
+            raw_linedef_t l;
+            if(degree[v]!=2){valid=0;break;}
+            k=a[v]==prev?b[v]:a[v];l=lines[k];
+            if(l.sidedef1>=ns||l.sidedef2>=ns||sides[l.sidedef1].sector!=i||
+               sides[l.sidedef2].sector!=i){valid=0;break;}
+            nextv=l.start==v?l.end:l.start;
+            area+=(double)verts[v].x*verts[nextv].y-(double)verts[nextv].x*verts[v].y;
+            prev=k;v=nextv;
+            if(v==start&&step+1!=count[i]){valid=0;break;}
+        }
+        if(!valid||v!=start||area==0)continue;
+        v=start;prev=-1;
+        for(step=0;step<count[i];step++){
+            raw_linedef_t *l;
+            int nextv,forward;
+            k=a[v]==prev?b[v]:a[v];l=&lines[k];
+            forward=l->start==v;nextv=forward?l->end:l->start;
+            if(forward!=(area<0)){
+                uint16_t swap=l->start;l->start=l->end;l->end=swap;
+                l->sidedef1=l->sidedef2;
+            }
+            l->sidedef2=NIL;
+            l->flags=(l->flags&~LINEFLAG_TWO_SIDED)|LINEFLAG_IMPASSABLE;
+            prev=k;v=nextv;
+        }
+        changed++;
+    }
+    if(changed)PrintMsg("ENHANCED: normalized %d isolated Surface Sector outlines for physical BSP\n",changed);
+done:
+    free(mark);free(head);free(count);free(degree);free(a);free(b);free(copy);
+    return result;
+}
+
 /* Verify the complete envelope AND current baked geometry before restoring.
  * Refuse stale compiled geometry rather than silently discarding edits. */
 static glbsp_ret_e restore_recovery(lump_t *meta) {
@@ -1150,6 +1309,8 @@ static void compile(lump_t *meta) {
     ctx->visited=checked(ctx->oldsecs);ctx->vertexhash=checked(65536*sizeof(int));
     ctx->localowner=checked(ctx->oldsecs*sizeof(int));ctx->solidback=checked(ctx->oldsecs*sizeof(int));
     ctx->anchor=checked(32768*sizeof(int));
+    ctx->physical_alias=checked(ctx->oldlines*sizeof(int));
+    for(i=0;i<ctx->oldlines;i++)ctx->physical_alias[i]=-1;
     for(i=0;i<ctx->oldsecs;i++)ctx->membership[i]=ctx->localowner[i]=ctx->solidback[i]=-1;
     for(i=0;i<32768;i++)ctx->anchor[i]=-1;
     parse_fs2(meta);
@@ -1227,7 +1388,11 @@ glbsp_ret_e FalseSurfaceCheck(void) {
         if(ret!=GLBSP_E_OK)return ret;
     }
     if(cur_info->unbake)return GLBSP_E_OK;
-    return capture_recovery();
+    {
+        glbsp_ret_e ret=capture_recovery();
+        if(ret!=GLBSP_E_OK)return ret;
+        return normalize_control_outlines(l);
+    }
 }
 glbsp_ret_e FalseSurfaceBuild(void) {
     lump_t *meta=FindLevelLump("ENHANCED");int bad;
@@ -1245,7 +1410,7 @@ glbsp_ret_e FalseSurfaceBuild(void) {
     if(!bad)compile(meta);
     free(ctx->vert.p);free(ctx->line.p);free(ctx->side.p);free(ctx->sec.p);free(ctx->seg.p);free(ctx->ss.p);
     free(ctx->leaf.p);free(ctx->node.p);free(ctx->walls.p);free(ctx->leafpos);free(ctx->membership);
-    free(ctx->anchor);free(ctx->localowner);free(ctx->solidback);free(ctx->meta);free(ctx->reject);
+    free(ctx->physical_alias);free(ctx->anchor);free(ctx->localowner);free(ctx->solidback);free(ctx->meta);free(ctx->reject);
     free(ctx->visited);free(ctx->vertexhash);free(ctx->refs);free(ctx->parent);
     free(ctx->source_to_line);free(ctx->wallhead);free(ctx->wallrefs.p);
     free(ctx->bandhead);free(ctx->bandnext);free(ctx->volumes);free(ctx->volume_edge);free(ctx);ctx=NULL;
