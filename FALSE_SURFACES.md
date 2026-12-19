@@ -96,9 +96,10 @@ No group directive, second tag, or side selector is required.
   geometry. The authored control geometry itself remains in the map.
 - The compiler groups adjacent receptors with identical donor/height-selector
   sets; disjoint regions remain independent even when sharing a donor.
-  The existing full-depth pool/rim constraints still apply. Adjacent
-  receptors with different sets, duplicates, self-links, donor sectors that
-  are also receptors, and overlapping plane heights are rejected.
+  False-plane footprints may include one-sided boundaries, open two-sided
+  boundaries with equal physical heights, and two-sided height changes.
+  Adjacent receptors with different sets, duplicates, self-links, donor
+  sectors that are also receptors, and coincident plane heights are rejected.
   Limit: eight distinct planes per receptor, 32 connected groups.
 
 ### Surface Linedefs
@@ -106,7 +107,7 @@ No group directive, second tag, or side selector is required.
 - `wall <receptor-linedef> <surface-linedef>`: zero-based original
   LINEDEFS indices. Front supplies front and back supplies back. If either
   corresponding side is absent, no donation occurs on that side.
-- On a false-surface pool boundary or internal physical height difference,
+- On a false-surface boundary or internal physical height difference,
   the corresponding donor side's sector floor/ceiling define a height
   interval. The interval must fully contain the wall band it supplies.
   Non-overlapping intervals let a single receptor receive several donors.
@@ -281,19 +282,25 @@ the full-grid reference in Doom 64 Remaster. This stage still uses a fixed
 
 ## Scope and limitations
 
-- Static, enclosed pools surrounded by dry sectors: all outside-facing
-  group boundaries require the adjacent non-member floor at or above the
-  highest false plane, and a ceiling at least as high as the group's real
-  maximum. The marked boundary itself must be full depth. Internal floors
-  and ceilings may vary. One-sided group boundaries and adjacent distinct
-  groups are rejected rather than silently producing broken geometry.
+- Static false planes can now terminate at open boundaries, including
+  equal-height neighboring sectors, or meet one-sided physical walls.
+  Planes must have distinct heights strictly within the physical group's
+  overall vertical bounds. Adjacent distinct plane stacks remain unsupported.
+  The one-sided route moves the physical middle texture onto an independent
+  full-height render wall, blanks the cloned physical sidedef, and retains
+  original line flags, blockmap and gameplay BSP ownership. Open boundaries
+  with no height change need no overlay wall. Other height changes use the
+  established independent wall route. Previously validated recessed boundaries
+  retain their original rendering order and output. These extended boundary
+  variants have structural/recovery tests but need Remaster visual testing.
 - Multiple disjoint groups are supported (up to 32 groups, up to 8 planes per
   group; only 1–3 planes are tested so far). Separate groups may reuse any
   physical gameplay tags. Sector geometry is not modified dynamically.
 - Preserve source wall texture hashes and offsets, but generated lines use
   the tested color-blending and occlusion flag recipe, not every special
-  pegging, scrolling, decal, middle-texture or mirror combination. Only the
-  moved upper/lower wall is reconstructed. The native visual appearance,
+  pegging, scrolling, decal, middle-texture or mirror combination. Moved
+  one-sided middle textures are reconstructed as lower walls; their exact
+  alignment, lighting and special flags may need additional work. The native visual appearance,
   particularly lighting, needs confirmation.
 - Render-only geometry does not create solid floors/ceilings or support
   overlapping physical rooms. Movement synchronization, true 3D collision,

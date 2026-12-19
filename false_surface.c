@@ -71,7 +71,7 @@ typedef struct {
     const raw_node_t *oldnode;
     const unsigned char *oldleaf;
     int oldsegs, oldsubs, oldnodes, oldsecs, oldlines, oldverts, oldleafbytes;
-    int *leafpos, *membership, *anchor, *localowner, *vertexhash;
+    int *leafpos, *membership, *anchor, *localowner, *solidback, *vertexhash;
     unsigned char *visited;
     Group groups[MAX_GROUPS]; int ng;
     int ax, split;
@@ -646,45 +646,66 @@ static void make_donors(void) {
             raw_sector_t fs,bs;raw_sidedef_t side,clone;Group *g;
             if(f<0||f>=ctx->oldsecs||ctx->membership[f]<0)continue;
             gi=ctx->membership[f];g=&ctx->groups[gi];
-            if(b<0)fail("marked sector touches a one-sided wall; use an enclosed pool with a dry rim in this prototype");
             if(b>=ctx->oldsecs)fail("invalid back sector");
-            fs=AT(ctx->sec,raw_sector_t,f);bs=AT(ctx->sec,raw_sector_t,b);
+            fs=AT(ctx->sec,raw_sector_t,f);
             side=AT(ctx->side,raw_sidedef_t,si);clone=side;
-            if(ctx->membership[b]==gi) {
-                int low=fs.floor_h<bs.floor_h,up=fs.ceil_h>bs.ceil_h;
-                if(!low&&!up)continue;
+            if(b<0) {
+                /* Draw a solid physical boundary as an independently owned
+                   full-height lower wall. The ordinary one-sided linedef
+                   still owns gameplay collision, sight and BSP lookup.
+                   Its middle texture is cloned/blanked, not the line itself.
+                   Use the same early leaf order as internal height changes. */
+                if(fs.floor_h>=fs.ceil_h||side.mid_index==BLANK||side.mid_index==NONE)continue;
                 k=ctx->localowner[f];
                 if(k<0)k=ctx->localowner[f]=sector(f,fs.floor_h,fs.ceil_h,BLANK,BLANK);
-                {
-                    raw_sidedef_t lo=side,hi=side;
-                    if(low)lo=wall_style(i,s,fs.floor_h,bs.floor_h,side);
-                    if(up)hi=wall_style(i,s,bs.ceil_h,fs.ceil_h,side);
-                    if(low&&up&&(lo.x_offset!=hi.x_offset||lo.y_offset!=hi.y_offset))
-                        fail("upper and lower internal wall donations require matching offsets");
-                    side=low?lo:hi;
-                    if(up)side.upper_index=hi.upper_index;
-                }
-                if(!low)side.lower_index=BLANK;
-                if(!up)side.upper_index=BLANK;
-                addwall(i,s,k,b,side,1);
-                if(low)clone.lower_index=BLANK;
-                if(up)clone.upper_index=BLANK;
+                if(ctx->solidback[f]<0)
+                    ctx->solidback[f]=sector(f,fs.ceil_h,fs.ceil_h,BLANK,BLANK);
+                side.lower_index=side.mid_index;side.upper_index=BLANK;
+                addwall(i,s,k,ctx->solidback[f],side,1);
+                clone.mid_index=BLANK;
             } else {
-                if(ctx->membership[b]>=0)fail("adjacent false-surface groups are not supported yet");
-                if(bs.floor_h<g->p[0].h||bs.ceil_h<g->maxs||fs.floor_h!=g->mins||fs.ceil_h!=g->maxs)fail("group boundary must be a full-depth pool next to a dry rim; internal platforms may vary");
-                raw_sidedef_t styled;
-                styled=wall_style(i,s,g->p[0].h,bs.floor_h,side);
-                styled.upper_index=BLANK;
-                addwall(i,s,g->surfaces[0],b,styled,0);
-                for(j=0;j<g->np-1;j++){
-                    styled=wall_style(i,s,g->p[j+1].h,g->p[j].h,side);
+                bs=AT(ctx->sec,raw_sector_t,b);
+                if(ctx->membership[b]>=0&&ctx->membership[b]!=gi)
+                    fail("adjacent sectors must share the same false-surface stack");
+                /* Preserve the previously verified recessed-boundary ordering.
+                   For open boundaries and other physical height differences use
+                   the independent-wall route already used for internal steps. */
+                if(ctx->membership[b]==gi||
+                    bs.floor_h<g->p[0].h||bs.ceil_h<g->maxs||
+                    fs.floor_h!=g->mins||fs.ceil_h!=g->maxs) {
+                    int low=fs.floor_h<bs.floor_h,up=fs.ceil_h>bs.ceil_h;
+                    if(!low&&!up)continue;
+                    k=ctx->localowner[f];
+                    if(k<0)k=ctx->localowner[f]=sector(f,fs.floor_h,fs.ceil_h,BLANK,BLANK);
+                    {
+                        raw_sidedef_t lo=side,hi=side;
+                        if(low)lo=wall_style(i,s,fs.floor_h,bs.floor_h,side);
+                        if(up)hi=wall_style(i,s,bs.ceil_h,fs.ceil_h,side);
+                        if(low&&up&&(lo.x_offset!=hi.x_offset||lo.y_offset!=hi.y_offset))
+                            fail("upper and lower internal wall donations require matching offsets");
+                        side=low?lo:hi;
+                        if(up)side.upper_index=hi.upper_index;
+                    }
+                    if(!low)side.lower_index=BLANK;
+                    if(!up)side.upper_index=BLANK;
+                    addwall(i,s,k,b,side,1);
+                    if(low)clone.lower_index=BLANK;
+                    if(up)clone.upper_index=BLANK;
+                } else {
+                    raw_sidedef_t styled;
+                    styled=wall_style(i,s,g->p[0].h,bs.floor_h,side);
                     styled.upper_index=BLANK;
-                    addwall(i,s,g->walls[j],g->surfaces[j],styled,1);
+                    addwall(i,s,g->surfaces[0],b,styled,0);
+                    for(j=0;j<g->np-1;j++){
+                        styled=wall_style(i,s,g->p[j+1].h,g->p[j].h,side);
+                        styled.upper_index=BLANK;
+                        addwall(i,s,g->walls[j],g->surfaces[j],styled,1);
+                    }
+                    styled=wall_style(i,s,g->mins,g->p[g->np-1].h,side);
+                    styled.upper_index=BLANK;
+                    addwall(i,s,g->bottomwall>=0?g->bottomwall:g->surfaces[g->np],g->surfaces[g->np-1],styled,1);
+                    clone.lower_index=BLANK;
                 }
-                styled=wall_style(i,s,g->mins,g->p[g->np-1].h,side);
-                styled.upper_index=BLANK;
-                addwall(i,s,g->bottomwall>=0?g->bottomwall:g->surfaces[g->np],g->surfaces[g->np-1],styled,1);
-                clone.lower_index=BLANK;
             }
             /* A physical sidedef may be shared by unrelated lines. Clone it
                before blanking the moved wall, preserving all other fields. */
@@ -1127,8 +1148,9 @@ static void compile(lump_t *meta) {
     init(&ctx->node,sizeof(raw_node_t),32767);init(&ctx->leaf,2,INT_MAX/4);init(&ctx->walls,sizeof(Wall),MAX_RECORDS);
     ctx->membership=checked(ctx->oldsecs*sizeof(int));
     ctx->visited=checked(ctx->oldsecs);ctx->vertexhash=checked(65536*sizeof(int));
-    ctx->localowner=checked(ctx->oldsecs*sizeof(int));ctx->anchor=checked(32768*sizeof(int));
-    for(i=0;i<ctx->oldsecs;i++)ctx->membership[i]=ctx->localowner[i]=-1;
+    ctx->localowner=checked(ctx->oldsecs*sizeof(int));ctx->solidback=checked(ctx->oldsecs*sizeof(int));
+    ctx->anchor=checked(32768*sizeof(int));
+    for(i=0;i<ctx->oldsecs;i++)ctx->membership[i]=ctx->localowner[i]=ctx->solidback[i]=-1;
     for(i=0;i<32768;i++)ctx->anchor[i]=-1;
     parse_fs2(meta);
     validate_groups();
@@ -1223,7 +1245,7 @@ glbsp_ret_e FalseSurfaceBuild(void) {
     if(!bad)compile(meta);
     free(ctx->vert.p);free(ctx->line.p);free(ctx->side.p);free(ctx->sec.p);free(ctx->seg.p);free(ctx->ss.p);
     free(ctx->leaf.p);free(ctx->node.p);free(ctx->walls.p);free(ctx->leafpos);free(ctx->membership);
-    free(ctx->anchor);free(ctx->localowner);free(ctx->meta);free(ctx->reject);
+    free(ctx->anchor);free(ctx->localowner);free(ctx->solidback);free(ctx->meta);free(ctx->reject);
     free(ctx->visited);free(ctx->vertexhash);free(ctx->refs);free(ctx->parent);
     free(ctx->source_to_line);free(ctx->wallhead);free(ctx->wallrefs.p);
     free(ctx->bandhead);free(ctx->bandnext);free(ctx->volumes);free(ctx->volume_edge);free(ctx);ctx=NULL;
