@@ -164,7 +164,7 @@ static int component(int x) {
     while(x!=r){int y=ctx->parent[x];ctx->parent[x]=r;x=y;}
     return r;
 }
-static void connect(int a,int b) {
+static void fs_connect_components(int a,int b) {
     a=component(a);b=component(b);
     if(a<b)ctx->parent[b]=a;
     else ctx->parent[a]=b;
@@ -319,7 +319,7 @@ static void parse_fs2(lump_t *l) {
         if(ctx->refs[a].n&&ctx->refs[b].n){
             if(!same_refs(&ctx->refs[a],&ctx->refs[b]))
                 fail("adjacent receptors have different surface lists; current renderer needs a common stack");
-            connect(a,b);
+            fs_connect_components(a,b);
         }
     }
     for(i=0;i<ctx->oldsecs;i++)if(ctx->refs[i].n){
