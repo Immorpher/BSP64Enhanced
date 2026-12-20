@@ -326,3 +326,51 @@ temporary WAD and replace the map only after successful compilation.
 Per-surface grid options, additional ENHANCED preprocessing flags, moving
 surfaces, and editor visual-mode preview remain later stages. FS1 does not
 need to be supported by the editor.
+
+## Donor lighting and middle-texture pegging
+
+Generated native wall fragments now retain the physical linedef's gradient,
+mirror and pegging bits instead of forcing color blending. The original
+physical line is still unchanged. Reconstructed upper/lower/middle spans
+translate their source texture anchor into the synthetic lower-wall slot.
+
+Standalone bands and cap-owned floating-volume walls with a **middle-slot**
+donor use the normal middle texture rules: default = authored ceiling/top;
+Lower Unpegged = authored floor/bottom; Upper Unpegged = world Z; Lower
+Unpegged takes priority if both are set. These anchors refer to the original
+donor range, not the clipped display range. Legacy lower/upper material slots
+retain their previous native step pegging. The conversion is static: moving
+the donor with a macro does not move its generated render helpers. The
+builder does not have texture dimensions; bottom pegging uses the equivalent
+repeating-texture anchor, subject to native offset wrap and mirror behavior.
+
+A generated visible plane, standalone band or floating-volume wall forwards
+only local lighting sector specials 1, 2, 3, 8, 9, 11, 17, 202, 204, 206 and
+208, plus the authored Sync Specials flag for those effects. Two visible
+faces from different donors with lighting effects use distinct render
+owners, even when they could share scrolling controls. Sector tags, secret,
+damage/crushing and other gameplay flags remain on the original sectors.
+Sequence Starter (205) is not forwarded because it requires a real sector
+sequence. The original sector special is still present on the authored
+control. A copied random/strobe thinker can have a different phase from
+other generated owners of the same donor; Sync Specials retains the native
+global thinker-family semantics rather than providing donor-specific sync.
+Legacy false-plane step walls may share cap owners and are not independently
+animated by their texture-style donor in this version.
+
+## Physical wall sliding
+
+The Doom 64 loader obtains each linedef's sliding angle from a SEG
+beginning at that linedef's original first vertex. ENHANCED wall aliases
+and grid clipping can remove this SEG while the original collidable
+linedef remains in the BLOCKMAP. Without the original angle, movement
+along vertical or diagonal walls can stick even with correct collision
+geometry.
+
+After generating all BSP leaves, the compiler preserves any missing
+or changed native angle initializer by appending its original SEG to
+the end of SEGS, outside every SSECTORS and LEAFS range. These records
+initialize the physical linedef at load time without drawing duplicate
+walls or affecting the BSP. The original BLOCKMAP is unchanged; generated
+render lines and ownership anchors remain excluded. BAKED 2 checksums
+include the complete SEGS lump, including these loader-only records.
