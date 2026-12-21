@@ -31,24 +31,19 @@
 #define LEAF 32768
 #define MAX_RECORDS 65534
 
-/* Native Doom 64 sector flags: liquid is a floor-only render effect. */
-#define FS_LIQUID 0x0004u
-#define FS_SYNC_SPECIALS 0x0008u
-#define FS_SCROLL_CEILING 0x0400u
-#define FS_SCROLL_FLOOR 0x0800u
-#define FS_SCROLL_CONTROL 0xf010u /* direction bits and fast scrolling */
 #define FS_WALL_SCROLL (LINEFLAG_SCROLL_LEFT|LINEFLAG_SCROLL_RIGHT|LINEFLAG_SCROLL_UP|LINEFLAG_SCROLL_DOWN)
-#define FS_WALL_PEG (LINEFLAG_UPPER_UNPEGGED|LINEFLAG_LOWER_UNPEGGED)
-#define FS_WALL_RENDER (FS_WALL_SCROLL|LINEFLAG_COLOR_BLENDING)
-#define FS_WALL_MIRROR (LINEFLAG_MIRROR_HORIZ|LINEFLAG_MIRROR_VERT)
 
-/* Pack only the material bits in their native linedef bit positions.
- * Never transfer actions, collision, sidedness or occlusion from a donor. */
-typedef uint32_t WallMaterial;
+/* Carry the entire authored linedef property record, not a rendering
+ * whitelist. Pack flags in their original native bit positions and keep
+ * the action, activation type and tag in the upper half. */
+typedef uint64_t WallMaterial;
 static WallMaterial donor_wall_material(raw_linedef_t l) {
-    return (l.flags&FS_WALL_PEG) |
-        ((uint32_t)(l.renderflags&FS_WALL_RENDER)<<16) |
-        ((uint32_t)(l.textureflags&FS_WALL_MIRROR)<<24);
+    return (WallMaterial)l.flags |
+        ((WallMaterial)l.renderflags<<16) |
+        ((WallMaterial)l.textureflags<<24) |
+        ((WallMaterial)l.type<<32) |
+        ((WallMaterial)l.usetype<<40) |
+        ((WallMaterial)l.tag<<48);
 }
 /* Lower-wall geometry normally anchors V at its top. Lower unpegged
  * already anchors to the render owner's ceiling, even for a clipped band.
@@ -534,79 +529,46 @@ static Point point(int i) {
 static int sector(int templ,int f,int c,int ft,int ct) {
     raw_sector_t s=AT(ctx->sec,raw_sector_t,templ);
     s.floor_h=f;s.ceil_h=c;s.floor_index=ft;s.ceiling_index=ct;
-    s.special=0;s.tag=0;s.flag=0;
+    /* All tags, specials, flags and colors survive on the render owner. */
     return append(&ctx->sec,&s);
 }
-/* Only self-contained light thinkers are valid on a render helper.
- * Sequence starter (205) depends on sector adjacency and tags; gameplay
- * specials must never be spawned on coincident render-only sectors. */
-static int light_special(raw_sector_t source) {
-    switch(source.special) {
-    case 1: case 2: case 3: case 8: case 9: case 11: case 17:
-    case 202: case 204: case 206: case 208:
-        return source.special;
-    default: return 0;
-    }
-}
-static void copy_light_special(int owner,raw_sector_t source) {
-    raw_sector_t *s=&AT(ctx->sec,raw_sector_t,owner);
-    s->special=light_special(source);
-    if(s->special)s->flag|=source.flag&FS_SYNC_SPECIALS;
-}
-/* Preserve only render flags of the visible face. A native sector shares
- * one direction/speed field between its floor and ceiling. Gameplay
- * specials, tags, and unrelated flags stay on the authored sector. */
-static unsigned plane_flags(unsigned flags,int ceiling,int texture) {
-    unsigned scroll=ceiling?FS_SCROLL_CEILING:FS_SCROLL_FLOOR;
-    unsigned render=0;
-    if(texture==BLANK||texture==NONE)return 0;
-    if(!ceiling)render=flags&FS_LIQUID;
-    if(flags&scroll)render|=flags&(scroll|FS_SCROLL_CONTROL);
-    return render;
-}
 static int surface_floor_sector(int donor,int f,int c,int ft,int ct) {
-    int owner=sector(donor,f,c,ft,ct);
-    AT(ctx->sec,raw_sector_t,owner).flag=plane_flags(ctx->author_secs[donor].flag,0,ft);
-    if(visible_texture(ft))copy_light_special(owner,ctx->author_secs[donor]);
-    return owner;
+    return sector(donor,f,c,ft,ct);
 }
 static int surface_ceiling_sector(int donor,int f,int c,int ft,int ct) {
-    int owner=sector(donor,f,c,ft,ct);
-    AT(ctx->sec,raw_sector_t,owner).flag=plane_flags(ctx->author_secs[donor].flag,1,ct);
-    if(visible_texture(ct))copy_light_special(owner,ctx->author_secs[donor]);
-    return owner;
+    return sector(donor,f,c,ft,ct);
 }
-/* Keep the established shared-interval layout whenever both faces can
- * use the same scroll controls. If not, an extra coincident render leaf
- * owns only the ceiling; the original floor owner remains the wall reference. */
+/* A shared interval can hold only one native tag, special and flag word.
+ * Give incompatible visible ceiling properties their own leaf rather
+ * than masking or merging either donor's authored properties. */
 static int shared_surface_sector(int donor,int f,int c,int ft,int ct,
                                  raw_sector_t ceiling_source,int same_source,int *extra) {
     raw_sector_t floor_source=ctx->author_secs[donor];
-    unsigned floor=plane_flags(floor_source.flag,0,ft);
-    unsigned ceiling=plane_flags(ceiling_source.flag,1,ct);
-    int owner,split_light=visible_texture(ft)&&visible_texture(ct)&&!same_source&&
-        (light_special(floor_source)||light_special(ceiling_source));
+    int different=floor_source.tag!=ceiling_source.tag ||
+        floor_source.special!=ceiling_source.special ||
+        floor_source.flag!=ceiling_source.flag;
     *extra=-1;
-    if(split_light||((floor&FS_SCROLL_FLOOR)&&(ceiling&FS_SCROLL_CEILING)&&
-       ((floor^ceiling)&FS_SCROLL_CONTROL))){
-        *extra=sector(donor,f,c,BLANK,ct);
-        AT(ctx->sec,raw_sector_t,*extra).flag=ceiling;
-        if(split_light)AT(ctx->sec,raw_sector_t,*extra).clr_ceiling=ceiling_source.clr_ceiling;
-        copy_light_special(*extra,ceiling_source);
-        ct=BLANK;ceiling=0;
+    if(visible_texture(ct) && !same_source &&
+       (different || (visible_texture(ft) && (floor_source.special||ceiling_source.special)))){
+        raw_sector_t s=ceiling_source;
+        s.floor_h=f;s.ceil_h=c;s.floor_index=BLANK;s.ceiling_index=ct;
+        *extra=append(&ctx->sec,&s);
+        ct=BLANK;
     }
-    owner=sector(donor,f,c,ft,ct);
-    AT(ctx->sec,raw_sector_t,owner).flag=floor|ceiling;
-    if(visible_texture(ft))copy_light_special(owner,floor_source);
-    else if(visible_texture(ct))copy_light_special(owner,ceiling_source);
-    return owner;
+    return sector(donor,f,c,ft,ct);
 }
 static int newline(int a,int b,int front,int back,raw_sidedef_t s,int noocc,WallMaterial material) {
     raw_sidedef_t t={0,0,BLANK,BLANK,NONE,0};
     raw_linedef_t l={0};s.sector=front;t.sector=back;
-    l.start=a;l.end=b;l.flags=LINEFLAG_TWO_SIDED|(noocc?LINEFLAG_NO_OCCLUSION:0)|(material&FS_WALL_PEG);
-    l.renderflags=(material>>16)&FS_WALL_RENDER;
-    l.textureflags=LINEFLAG_NO_BLOCKMAP|((material>>24)&FS_WALL_MIRROR);
+    l.start=a;l.end=b;
+    /* These generated lines really have two sidedefs, and must remain
+       outside the physical BLOCKMAP. Preserve every other authored bit. */
+    l.flags=(uint16_t)material|LINEFLAG_TWO_SIDED|(noocc?LINEFLAG_NO_OCCLUSION:0);
+    l.renderflags=(uint8_t)(material>>16);
+    l.textureflags=(uint8_t)(material>>24)|LINEFLAG_NO_BLOCKMAP;
+    l.type=(uint8_t)(material>>32);
+    l.usetype=(uint8_t)(material>>40);
+    l.tag=(uint16_t)(material>>48);
     l.sidedef1=append(&ctx->side,&s);l.sidedef2=append(&ctx->side,&t);
     return append(&ctx->line,&l);
 }
@@ -630,10 +592,26 @@ static void add_band(int li,int flip,int lo,int hi,int ceiling,raw_sidedef_t sty
     if(lo>=hi)return;
     lower=sector(style.sector,lo,ceiling,BLANK,BLANK);
     upper=sector(style.sector,hi,ceiling,BLANK,BLANK);
-    copy_light_special(lower,AT(ctx->sec,raw_sector_t,style.sector));
     style.upper_index=BLANK;
     addwall(li,flip,lower,upper,style,1,material);
     AT(ctx->walls,Wall,ctx->walls.n-1).standalone=1;
+}
+/* A standalone middle-slot band uses one render-only front sector. Its
+ * floor and ceiling remain independent native action targets. Only the
+ * generated line's sidedness is adjusted to match its actual sidedefs. */
+static void native_middle_band(int li,int flip,int lo,int hi,raw_sidedef_t style,WallMaterial material) {
+    raw_linedef_t src=AT(ctx->line,raw_linedef_t,li),l={0};
+    Wall w={0};
+    int local=sector(style.sector,lo,hi,BLANK,BLANK);
+    l.start=flip?src.end:src.start;l.end=flip?src.start:src.end;
+    l.flags=((uint16_t)material&~LINEFLAG_TWO_SIDED)|LINEFLAG_NO_OCCLUSION;
+    l.renderflags=(uint8_t)(material>>16);
+    l.textureflags=(uint8_t)(material>>24)|LINEFLAG_NO_BLOCKMAP;
+    l.type=(uint8_t)(material>>32);l.usetype=(uint8_t)(material>>40);l.tag=(uint16_t)(material>>48);
+    style.sector=local;style.upper_index=BLANK;style.lower_index=BLANK;
+    l.sidedef1=append(&ctx->side,&style);l.sidedef2=NIL;
+    w.line=append(&ctx->line,&l);w.owner=local;w.source=li;w.side=flip;w.standalone=1;
+    append(&ctx->walls,&w);
 }
 /* Do not rewrite the physical line used by collision or map actions.
  * Its rendering alias preserves sector ownership, but a replaced texture
@@ -653,7 +631,6 @@ static void blank_physical_slot(int li,int flip,int slot) {
     if(flip)l.sidedef2=si;else l.sidedef1=si;
     l.flags|=LINEFLAG_NO_OCCLUSION;
     l.textureflags|=LINEFLAG_NO_BLOCKMAP;
-    l.type=l.usetype=l.tag=0;
     /* If the alias shares the original front side, let only the physical
        line advance its offsets. If the front was cloned, animate it too. */
     l.renderflags&=~FS_WALL_SCROLL;
@@ -662,12 +639,46 @@ static void blank_physical_slot(int li,int flip,int slot) {
     if(alias>=0)AT(ctx->line,raw_linedef_t,alias)=l;
     else ctx->physical_alias[li]=append(&ctx->line,&l);
 }
-/* Preserve native solid-wall areas not replaced by a donation. The
- * ordinary line remains unchanged; only overlapping solid spans are
- * transferred to independent render pieces. */
+/* Native backing for independent middle bands. Keep the
+ * complete real native wall, with its own floor and ceiling and offsets.
+ * Two-sided walls reference the actual adjacent physical sector, so the
+ * step/soffit still follows that sector's native movement. This line is
+ * itself a render-only alias; the physical original remains intact. */
+static void native_band_backing(int li,int flip,int own,int opp,raw_sidedef_t style) {
+    raw_linedef_t src=AT(ctx->line,raw_linedef_t,li);
+    raw_sector_t room=AT(ctx->sec,raw_sector_t,own);
+    WallMaterial material=native_wall_material(li,flip);
+    if(opp<0) {
+        if(!visible_texture(style.mid_index))return;
+        native_middle_band(li,flip,room.floor_h,room.ceil_h,style,material);
+        blank_physical_slot(li,flip,0);
+        return;
+    }
+    if(!visible_texture(style.upper_index)&&!visible_texture(style.lower_index)&&
+       !(visible_texture(style.mid_index)&&(material&LINEFLAG_RENDER_MIDDLE)))return;
+    {
+        int local=sector(own,room.floor_h,room.ceil_h,BLANK,BLANK);
+        Wall w={0};
+        w.line=newline(flip?src.end:src.start,flip?src.start:src.end,local,opp,style,1,material);
+        w.owner=local;w.source=li;w.side=flip;w.standalone=1;
+        append(&ctx->walls,&w);
+        /* Render the native side once, in the backing leaf. Retain all
+         * original sidedefs, flags, action and tag in the physical map. */
+        if(visible_texture(style.lower_index))blank_physical_slot(li,flip,1);
+        if(visible_texture(style.upper_index))blank_physical_slot(li,flip,2);
+        if(visible_texture(style.mid_index)&&(material&LINEFLAG_RENDER_MIDDLE))
+            blank_physical_slot(li,flip,0);
+    }
+}
+/* Keep each affected native solid span continuously textured behind the
+ * donated bands. Cutting out the initial band interval leaves a permanent
+ * hole when its native tagged action moves it. Emit the backing after the
+ * bands in the existing render order, retaining the receiver's own sector
+ * properties and linedef material (never the donor's tag or flags).
+ * The physical line remains unchanged. */
 static void native_span(int li,int flip,int lo,int hi,int ceiling,int slot,
                         raw_sidedef_t original,int first,int last,int force) {
-    int j,z,overlap=force,tex,source_lo=lo,source_hi=hi;
+    int j,overlap=force,tex,source_lo=lo,source_hi=hi;
     WallMaterial material=native_wall_material(li,flip);
     int other=sideowner(AT(ctx->line,raw_linedef_t,li),1-flip);
     if(other>=0){
@@ -683,28 +694,16 @@ static void native_span(int li,int flip,int lo,int hi,int ceiling,int slot,
         raw_linedef_t l=AT(ctx->line,raw_linedef_t,w.line);
         int bot=sideowner(l,0),top=sideowner(l,1);
         if(AT(ctx->sec,raw_sector_t,bot).floor_h<hi&&
-           AT(ctx->sec,raw_sector_t,top).floor_h>lo){overlap=1;break;}
+           (top<0?AT(ctx->sec,raw_sector_t,bot).ceil_h:AT(ctx->sec,raw_sector_t,top).floor_h)>lo){overlap=1;break;}
     }
     if(!overlap)return;
     blank_physical_slot(li,flip,slot);
-    for(z=lo;z<hi;){
-        int next=hi,covered=0;
-        for(j=first;j<last;j++){
-            Wall w=AT(ctx->walls,Wall,j);
-            raw_linedef_t l=AT(ctx->line,raw_linedef_t,w.line);
-            int a=AT(ctx->sec,raw_sector_t,sideowner(l,0)).floor_h;
-            int b=AT(ctx->sec,raw_sector_t,sideowner(l,1)).floor_h;
-            if(a<=z&&b>z){covered=1;if(b<next)next=b;}
-            else if(a>z&&a<next)next=a;
-        }
-        if(!covered){
-            raw_sidedef_t style=original;
-            style.lower_index=tex;
-            style.y_offset=(uint16_t)native_wall_y(original.y_offset,slot,source_lo,source_hi,
-                                                   next,ceiling,material);
-            add_band(li,flip,z,next,ceiling,style,material);
-        }
-        z=next;
+    {
+        raw_sidedef_t style=original;
+        style.lower_index=tex;
+        style.y_offset=(uint16_t)native_wall_y(original.y_offset,slot,source_lo,source_hi,
+                                               hi,ceiling,material);
+        add_band(li,flip,lo,hi,ceiling,style,material);
     }
 }
 /* A volume cap touching a solid boundary needs the same independent wall
@@ -717,12 +716,10 @@ static void volume_solid_wall(int li,int flip,int owner) {
     Wall w={0};
     if(ctx->physical_alias[li]>=0||side.mid_index==BLANK||side.mid_index==NONE)return;
     local=sector(owner,room.floor_h,room.ceil_h,BLANK,BLANK);
-    copy_light_special(local,room);
     l.start=flip?l.end:l.start;
     l.end=flip?AT(ctx->line,raw_linedef_t,li).start:l.end;
     l.flags&=~LINEFLAG_TWO_SIDED;
     l.textureflags|=LINEFLAG_NO_BLOCKMAP;
-    l.type=l.usetype=l.tag=0;
     if(flip)l.renderflags&=~FS_WALL_SCROLL;
     side.sector=local;l.sidedef1=append(&ctx->side,&side);l.sidedef2=NIL;
     w.line=append(&ctx->line,&l);w.owner=local;w.source=li;w.side=flip;w.standalone=1;
@@ -817,31 +814,28 @@ static void make_volumes(void) {
                 other=AT(ctx->sec,raw_sector_t,outside);
                 ctx->volume_edge[i]=1;
                 if(volume_style(i,1-flip,v,&sd,&material,&middle)){
-                    int lo=v.lo>other.floor_h?v.lo:other.floor_h;
-                    int hi=v.hi<other.ceil_h?v.hi:other.ceil_h;
-                    if(lo<hi){
-                        int top=v.top;
-                        if(hi!=v.hi)top=sector(sd.sector,hi,other.ceil_h,BLANK,BLANK);
-                        low=sector(sd.sector,lo,other.ceil_h,BLANK,BLANK);
-                        copy_light_special(low,ctx->author_secs[sd.sector]);
-                        sd.y_offset=(uint16_t)(middle?middle_wall_y(sd.y_offset,v.lo,v.hi,hi,other.ceil_h,material):
-                                                       donated_wall_y(sd.y_offset,v.hi,hi,material));
-                        addwall(i,1-flip,low,top,sd,1,material);
+                    /* Do not bake physical clipping into movable endpoints.
+                     * Keep the native top cap's floor as the upper wall edge,
+                     * and a complete donor-owned floor as its lower edge.
+                     * Ordinary physical surfaces must hide off-room portions. */
+                    if(v.lo<v.hi){
+                        int ceiling=maxheight(other.ceil_h,v.hi);
+                        low=sector(sd.sector,v.lo,ceiling,BLANK,BLANK);
+                        sd.y_offset=(uint16_t)(middle?middle_wall_y(sd.y_offset,v.lo,v.hi,v.hi,ceiling,material):
+                                                       donated_wall_y(sd.y_offset,v.hi,v.hi,material));
+                        addwall(i,1-flip,low,v.top,sd,1,material);
                         AT(ctx->walls,Wall,ctx->walls.n-1).standalone=1;
                     }
                 }
                 /* Respect an explicitly linked interior side; a one-sided
                    donor instead leaves the inside faces invisible. */
                 if(volume_style(i,flip,v,&sd,&material,&middle)){
-                    int lo=maxheight(v.lo,room.floor_h),hi=minheight(v.hi,room.ceil_h);
-                    if(lo<hi){
-                        int top=v.top;
-                        if(hi!=v.hi)top=sector(sd.sector,hi,room.ceil_h,BLANK,BLANK);
-                        low=sector(sd.sector,lo,room.ceil_h,BLANK,BLANK);
-                        copy_light_special(low,ctx->author_secs[sd.sector]);
-                        sd.y_offset=(uint16_t)(middle?middle_wall_y(sd.y_offset,v.lo,v.hi,hi,room.ceil_h,material):
-                                                       donated_wall_y(sd.y_offset,v.hi,hi,material));
-                        addwall(i,flip,low,top,sd,1,material);
+                    if(v.lo<v.hi){
+                        int ceiling=maxheight(room.ceil_h,v.hi);
+                        low=sector(sd.sector,v.lo,ceiling,BLANK,BLANK);
+                        sd.y_offset=(uint16_t)(middle?middle_wall_y(sd.y_offset,v.lo,v.hi,v.hi,ceiling,material):
+                                                       donated_wall_y(sd.y_offset,v.hi,v.hi,material));
+                        addwall(i,flip,low,v.top,sd,1,material);
                         AT(ctx->walls,Wall,ctx->walls.n-1).standalone=1;
                     }
                 }
@@ -851,11 +845,10 @@ static void make_volumes(void) {
 }
 /* A wall not consumed by a cap or legacy wall-style donation can be a
  * standalone trimmed wall, also along an enhanced receptor boundary.
- * Both boundary flats are blank. A lower-wall seg from the visible
- * side spans the source side sector's actual floor-to-ceiling heights.
- * This is the same lower-wall construction as the tested wall-only lab;
- * emit it only from cells touching the actual physical receptor edge.
- */
+ * Both boundary flats are blank. Use the native middle slot for
+ * middle-slot donors, preserving both authored vertical edges. Legacy
+ * lower-slot donors retain the previous clipped lower-wall construction.
+ * Emit these render owners only in cells touching the receptor edge. */
 static void make_bands(void) {
     int i,flip,k;
     if(!ctx->wallhead)return;
@@ -865,7 +858,7 @@ static void make_bands(void) {
         if(f>=ctx->oldsecs||b>=ctx->oldsecs)fail("invalid receptor sector");
         if(f>=0&&b>=0&&!(l.flags&LINEFLAG_TWO_SIDED))fail("receptor has two sidedefs but lacks the two-sided flag");
         for(flip=0;flip<2;flip++){
-            int own=flip?b:f,opp=flip?f:b,first=ctx->walls.n,last;
+            int own=flip?b:f,opp=flip?f:b,first=ctx->walls.n,last,native_middle=0;
             raw_sidedef_t receiver;
             raw_sector_t room;
             if(own<0)continue;
@@ -890,8 +883,18 @@ static void make_bands(void) {
                 int middle=!visible_texture(style.lower_index);
                 if(middle)style.lower_index=style.mid_index;
                 r->used=1;
-                if(lo>=hi||style.lower_index==BLANK||style.lower_index==NONE)continue;
                 material=donor_wall_material(source);
+                /* Keep the authored interval even when partly or completely
+                 * hidden. A later native action may reveal it. The receiver's
+                 * physical geometry, not a compile-time clamp, hides it. */
+                if(middle && visible_texture(style.mid_index)) {
+                    if(range.floor_h<range.ceil_h) {
+                        native_middle_band(i,flip,range.floor_h,range.ceil_h,style,material);
+                        native_middle=1;
+                    }
+                    continue;
+                }
+                if(lo>=hi||style.lower_index==BLANK||style.lower_index==NONE)continue;
                 style.y_offset=(uint16_t)(middle?middle_wall_y(style.y_offset,range.floor_h,range.ceil_h,
                                                                hi,room.ceil_h,material):
                                                    donated_wall_y(style.y_offset,range.ceil_h,hi,material));
@@ -899,6 +902,10 @@ static void make_bands(void) {
             }
             last=ctx->walls.n;
             if(first==last&&!ctx->mixed_band[i])continue;
+            if(native_middle) {
+                native_band_backing(i,flip,own,opp,receiver);
+                continue;
+            }
             if(opp<0)native_span(i,flip,room.floor_h,room.ceil_h,room.ceil_h,0,receiver,first,last,ctx->mixed_band[i]);
             else {
                 raw_sector_t other=AT(ctx->sec,raw_sector_t,opp);
@@ -990,7 +997,6 @@ static void make_donors(void) {
                 k=ctx->localowner[f];
                 if(k<0){
                     k=ctx->localowner[f]=sector(f,fs.floor_h,fs.ceil_h,BLANK,BLANK);
-                    copy_light_special(k,fs);
                 }
                 /* Keep the otherwise unused placeholder sector from the
                    tested 06 layout so its known-good baked output stays
@@ -1004,7 +1010,6 @@ static void make_donors(void) {
                     render.start=s?l.end:l.start;render.end=s?l.start:l.end;
                     render.flags &= ~LINEFLAG_TWO_SIDED;
                     render.textureflags |= LINEFLAG_NO_BLOCKMAP;
-                    render.type=render.usetype=render.tag=0;
                     if(s)render.renderflags&=~FS_WALL_SCROLL;
                     rs.sector=k;render.sidedef1=append(&ctx->side,&rs);
                     render.sidedef2=NIL;
@@ -1017,7 +1022,6 @@ static void make_donors(void) {
                     blank.mid_index=BLANK;
                     alias.flags|=LINEFLAG_NO_OCCLUSION;
                     alias.textureflags|=LINEFLAG_NO_BLOCKMAP;
-                    alias.type=alias.usetype=alias.tag=0;
                     k=append(&ctx->side,&blank);
                     if(s){alias.sidedef2=k;alias.renderflags&=~FS_WALL_SCROLL;}else alias.sidedef1=k;
                     ctx->physical_alias[i]=append(&ctx->line,&alias);
@@ -1030,16 +1034,29 @@ static void make_donors(void) {
                 /* Preserve the previously verified recessed-boundary ordering.
                    For open boundaries and other physical height differences use
                    the independent-wall route already used for internal steps. */
-                if(ctx->membership[b]>=0||g->independent||
+                if(ctx->wallhead[i]<0) {
+                    /* An ordinary step or soffit belongs to the two physical
+                       sectors, not the false plane(s). Keep an uninterrupted
+                       native upper/lower wall, including slots that may open
+                       later through native floor/ceiling actions. */
+                    int low=visible_texture(side.lower_index),up=visible_texture(side.upper_index);
+                    if(!low&&!up)continue;
+                    k=ctx->localowner[f];
+                    if(k<0)
+                        k=ctx->localowner[f]=sector(f,fs.floor_h,fs.ceil_h,BLANK,BLANK);
+                    if(!low)side.lower_index=BLANK;
+                    if(!up)side.upper_index=BLANK;
+                    addwall(i,s,k,b,side,1,native_wall_material(i,s));
+                    if(low)clone.lower_index=BLANK;
+                    if(up)clone.upper_index=BLANK;
+                } else if(ctx->membership[b]>=0||g->independent||
                     bs.floor_h<g->p[0].h||bs.ceil_h<g->maxs||
                     fs.floor_h!=g->mins||fs.ceil_h!=g->maxs) {
                     int low=fs.floor_h<bs.floor_h,up=fs.ceil_h>bs.ceil_h;
                     if(!low&&!up)continue;
                     k=ctx->localowner[f];
-                    if(k<0){
-                    k=ctx->localowner[f]=sector(f,fs.floor_h,fs.ceil_h,BLANK,BLANK);
-                    copy_light_special(k,fs);
-                }
+                    if(k<0)
+                        k=ctx->localowner[f]=sector(f,fs.floor_h,fs.ceil_h,BLANK,BLANK);
                     {
                         raw_sidedef_t lo=side,hi=side;
                         WallMaterial lo_material=native_wall_material(i,s),hi_material=lo_material;
@@ -1048,7 +1065,6 @@ static void make_donors(void) {
                         if(low&&up&&(lo.x_offset!=hi.x_offset||lo.y_offset!=hi.y_offset||lo_material!=hi_material)){
                             /* Separate upper span with its own independent owner. */
                             int upperOwner=sector(f,fs.floor_h,fs.ceil_h,BLANK,BLANK);
-                            copy_light_special(upperOwner,fs);
                             hi.lower_index=BLANK;
                             addwall(i,s,upperOwner,b,hi,1,hi_material);
                             AT(ctx->walls,Wall,ctx->walls.n-1).standalone=1;
