@@ -33,6 +33,7 @@
 #include "reject.h"
 #include <pthread.h>
 #include "level.h"
+#include "false_surface.h"
 #include "node.h"
 #include "seg.h"
 #include "structs.h"
@@ -509,7 +510,7 @@ static int BlockLineRemoval(linedef_t *L)
 
   if((L->flags & LINEFLAG_HIDE_AUTOMAP) && (L->flags & LINEFLAG_SHOW_AUTOMAP)) return 1; //dma: if both "show" and "hide" (on automap), then skip this line.
 
-  if(L->specials[1] & LINEFLAG_NO_BLOCKMAP) return 1; //immorpher: unused flag to hide line from blockmap
+  if((L->specials[1] & LINEFLAG_NO_BLOCKMAP) || EnhancedNoBlockmap(L->source_index)) return 1; //immorpher: unused flag to hide line from blockmap
 
   if ((L->flags & LINEFLAG_TWO_SIDED) && (L->tag == 0) && (L->specials[2] == 0) && (L->specials[3] == 0) && !(L->flags & LINEFLAG_IMPASSABLE) && !(L->flags & LINEFLAG_BLOCK_MONSTERS) && !(L->flags & LINEFLAG_BLOCK_PROJ) && !(L->specials[1] & LINEFLAG_BLOCK_PLAYER)) //immorpher: does the line have the right properties to be considered to be automatically excluded?
   {

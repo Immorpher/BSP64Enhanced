@@ -26,7 +26,22 @@
 #define BLANK 58801
 #define NONE 111
 #define MAX_POLY 256
-#define GRID 8
+/* Legacy FS2 maps which lack a clip record keep the original 8-unit grid. */
+#define LEGACY_DENSITY 5
+static unsigned char *clip_density, *blind_sector, *line_options;
+static int metadata_sectors, metadata_lines;
+#define ENH_NO_BLOCKMAP 1
+#define ENH_MERGE_SIDES 2
+
+int EnhancedBlind(int sector) {
+    return sector>=0 && sector<metadata_sectors && blind_sector[sector];
+}
+int EnhancedNoBlockmap(int line) {
+    return line>=0 && line<metadata_lines && (line_options[line]&ENH_NO_BLOCKMAP);
+}
+int EnhancedMergeSides(int line) {
+    return line>=0 && line<metadata_lines && (line_options[line]&ENH_MERGE_SIDES);
+}
 #define NIL 65535
 #define LEAF 32768
 #define MAX_RECORDS 65534
@@ -92,6 +107,13 @@ typedef struct { int n, capacity; SurfaceRef *ref; } SurfaceSet;
 typedef struct { int donor, lo, hi, top, bottom; } Volume;
 typedef struct { int n, capacity; Volume *v; } VolumeSet;
 typedef struct { int receiver, donor, next, used; unsigned handled; } WallRef;
+/* One sorted list of render owners per original BSP leaf.  The physical
+ * cells use max_density; each cap may finish at an earlier grid tier. */
+typedef struct { int owner, rank, density; } GridCap;
+typedef struct {
+    int n, max_density, active[8];
+    GridCap *caps;
+} GridPlan;
 typedef struct {
     Vec vert, line, side, sec, seg, ss, leaf, node, walls, wallrefs;
     SurfaceSet *refs;
@@ -110,9 +132,10 @@ typedef struct {
     const raw_node_t *oldnode;
     const unsigned char *oldleaf;
     int oldsegs, oldsubs, oldnodes, oldsecs, oldlines, oldverts, oldleafbytes;
-    int *leafpos, *membership, *anchor, *localowner, *solidback, *vertexhash;
+    int *leafpos, *membership, *anchor, *localowner, *solidback, *vertexhash, *backing, *sector_source, *density;
     unsigned char *visited;
     Group *groups; int ng;
+    GridCap *grid_caps; /* current region's temporary plan, owned for failure cleanup */
     int ax, split;
     int anchor_v1, anchor_v2;
     char *meta;
@@ -343,6 +366,10 @@ static void parse_fs2(lump_t *l) {
                 if(AT(ctx->wallrefs,WallRef,k).donor==b)fail("duplicate wall relationship");
             ref=(WallRef){rc,b,ctx->wallhead[rc],0,0};
             ctx->wallhead[rc]=append(&ctx->wallrefs,&ref);
+        }else if(!strcmp(w[0],"clip")||!strcmp(w[0],"blind")||
+                 !strcmp(w[0],"noblockmap")||!strcmp(w[0],"mergesides")||
+                 !strcmp(w[0],"label")) {
+            /* Validated and indexed by read_metadata_options before normal BSP. */
         }else fail("unknown FS2 directive");
     }
     if(!header)fail("missing FS2 header");
@@ -395,7 +422,7 @@ static void parse_fs2(lump_t *l) {
         if(g->template<0||s.floor_h<g->mins){g->mins=s.floor_h;g->template=i;}
         if(s.ceil_h>g->maxs)g->maxs=s.ceil_h;
     }
-    if(!ctx->ng&&!ctx->wallrefs.n&&!ctx->nvolumes)fail("FS2 requires at least one surface, volume or wall relationship");
+
 }
 static int minheight(int a,int b){return a<b?a:b;}
 static int maxheight(int a,int b){return a>b?a:b;}
@@ -530,6 +557,7 @@ static int sector(int templ,int f,int c,int ft,int ct) {
     raw_sector_t s=AT(ctx->sec,raw_sector_t,templ);
     s.floor_h=f;s.ceil_h=c;s.floor_index=ft;s.ceiling_index=ct;
     /* All tags, specials, flags and colors survive on the render owner. */
+    ctx->sector_source[ctx->sec.n]=ctx->sector_source[templ];
     return append(&ctx->sec,&s);
 }
 static int surface_floor_sector(int donor,int f,int c,int ft,int ct) {
@@ -541,18 +569,13 @@ static int surface_ceiling_sector(int donor,int f,int c,int ft,int ct) {
 /* A shared interval can hold only one native tag, special and flag word.
  * Give incompatible visible ceiling properties their own leaf rather
  * than masking or merging either donor's authored properties. */
+/* Keep the faces in distinct sectors for initial-height sorting, even
+ * when native tags and properties happen to match. */
 static int shared_surface_sector(int donor,int f,int c,int ft,int ct,
-                                 raw_sector_t ceiling_source,int same_source,int *extra) {
-    raw_sector_t floor_source=ctx->author_secs[donor];
-    int different=floor_source.tag!=ceiling_source.tag ||
-        floor_source.special!=ceiling_source.special ||
-        floor_source.flag!=ceiling_source.flag;
+                                 int ceiling_donor,int *extra) {
     *extra=-1;
-    if(visible_texture(ct) && !same_source &&
-       (different || (visible_texture(ft) && (floor_source.special||ceiling_source.special)))){
-        raw_sector_t s=ceiling_source;
-        s.floor_h=f;s.ceil_h=c;s.floor_index=BLANK;s.ceiling_index=ct;
-        *extra=append(&ctx->sec,&s);
+    if(visible_texture(ct)) {
+        *extra=sector(ceiling_donor,f,c,BLANK,ct);
         ct=BLANK;
     }
     return sector(donor,f,c,ft,ct);
@@ -931,7 +954,6 @@ static void make_donors(void) {
     int i,j,k,s;
     for(i=0;i<ctx->ng;i++){
         Group *g=&ctx->groups[i];Plane *p=g->p;int n=g->np;
-        raw_sector_t template=AT(ctx->sec,raw_sector_t,g->template);
         if(g->independent){
             g->bottomwall=-1;
             for(j=0;j<n;j++){
@@ -942,10 +964,10 @@ static void make_donors(void) {
             }
             continue;
         }
-        g->surfaces[0]=shared_surface_sector(p[0].light,p[0].h,g->maxs,p[0].top,template.ceiling_index,
-            template,0,&g->extra_ceilings[0]);
+        g->surfaces[0]=shared_surface_sector(p[0].light,p[0].h,g->maxs,p[0].top,BLANK,
+            g->template,&g->extra_ceilings[0]);
         for(j=1;j<n;j++)g->surfaces[j]=shared_surface_sector(p[j].light,p[j].h,p[j-1].h,p[j].top,p[j-1].bottom,
-            ctx->author_secs[p[j-1].light],p[j].light==p[j-1].light,&g->extra_ceilings[j]);
+            p[j-1].light,&g->extra_ceilings[j]);
         g->surfaces[n]=surface_ceiling_sector(p[n-1].light,g->mins,p[n-1].h,BLANK,p[n-1].bottom);
         for(j=0;j<n-1;j++)g->walls[j]=sector(p[j].light,p[j+1].h,p[j].h,BLANK,BLANK);
         /* A single recessed plane could expose blocks of its submerged
@@ -1104,6 +1126,58 @@ static void make_donors(void) {
         }
     }
 }
+static void volume_backing_walls(void) {
+    int i,flip;
+    for(i=0;i<ctx->oldlines;i++){
+        raw_linedef_t l=AT(ctx->line,raw_linedef_t,i);
+        int f=sideowner(l,0),b=sideowner(l,1);
+        if(f<0||b<0||ctx->wallhead[i]>=0)continue;
+        for(flip=0;flip<2;flip++){
+            int own=flip?b:f,opp=flip?f:b;
+            raw_sidedef_t style=AT(ctx->side,raw_sidedef_t,flip?l.sidedef2:l.sidedef1);
+            if(!ctx->volumes[own].n||ctx->membership[own]>=0)continue;
+            native_band_backing(i,flip,own,opp,style);
+        }
+    }
+}
+static int cap_rank(int owner) {
+    raw_sector_t s=AT(ctx->sec,raw_sector_t,owner);
+    int floor=visible_texture(s.floor_index),ceil=visible_texture(s.ceiling_index);
+    if(!floor&&!ceil)return 0;
+    if(floor&&ceil)fail("cap sort requires separate face owners");
+    return floor?1:2;
+}
+static int cap_compare(int a,int b) {
+    int aa=cap_rank(a),bb=cap_rank(b);
+    raw_sector_t x=AT(ctx->sec,raw_sector_t,a),y=AT(ctx->sec,raw_sector_t,b);
+    if(aa!=bb)return aa-bb;
+    if(aa==1)return (int)x.floor_h-y.floor_h;     /* low->high floors */
+    if(aa==2)return (int)y.ceil_h-x.ceil_h;      /* high->low ceilings */
+    return 0;
+}
+/* The physical cells retain the finest requested density on each receptor.
+ * The render cap grid plan can terminate individual faces earlier. */
+static void prepare_backing(void) {
+    int i,j;
+    ctx->backing=checked((size_t)ctx->oldsecs*sizeof(int));
+    ctx->density=checked((size_t)ctx->oldsecs*sizeof(int));
+    for(i=0;i<ctx->oldsecs;i++){
+        raw_sector_t old=AT(ctx->sec,raw_sector_t,i);
+        ctx->backing[i]=-1;
+        if(!is_receptor(i))continue;
+        for(j=0;j<ctx->refs[i].n;j++){
+            int d=clip_density[ctx->refs[i].ref[j].donor];
+            if(d>ctx->density[i])ctx->density[i]=d;
+        }
+        for(j=0;j<ctx->volumes[i].n;j++){
+            int d=clip_density[ctx->volumes[i].v[j].donor];
+            if(d>ctx->density[i])ctx->density[i]=d;
+        }
+        ctx->backing[i]=sector(i,old.floor_h,old.ceil_h,old.floor_index,old.ceiling_index);
+        AT(ctx->sec,raw_sector_t,i).floor_index=BLANK;
+        AT(ctx->sec,raw_sector_t,i).ceiling_index=BLANK;
+    }
+}
 static int seg(int a,int b,int li,int flip) {
     raw_linedef_t l=AT(ctx->line,raw_linedef_t,li);
     Point p=point(a),q=point(b),o=point(flip?l.end:l.start);
@@ -1216,40 +1290,83 @@ static int has_wall_edge(const Poly *p,int owner,const int *edge) {
     }
     return 0;
 }
-static int cell(const Poly *p,int old,int owner,Group *g) {
-    int edge[MAX_POLY],i,j,root,k;
-    raw_subsec_t src=ctx->oldss[old];
+static void region_edges(const Poly *p,int old,int *edge) {
+    int i,j;raw_subsec_t src=ctx->oldss[old];
     for(i=0;i<p->n;i++){
         edge[i]=-1;
-        for(j=src.first;j<src.first+src.num;j++)if(matches(p->p[i],p->p[(i+1)%p->n],ctx->oldseg[j])){edge[i]=j;break;}
+        for(j=src.first;j<src.first+src.num;j++)
+            if(matches(p->p[i],p->p[(i+1)%p->n],ctx->oldseg[j])){
+                edge[i]=j;break;
+            }
     }
-    root=emit_leaf(p,owner,old,0,edge);
-    if(g){
-        for(i=g->no-1;i>=0;i--){
-            if(g->order[i]==g->bottomwall&&!has_wall_edge(p,g->bottomwall,edge))continue;
-            k=emit_leaf(p,g->order[i],old,1,edge);
-            root=node(ctx->split,0,0,256,k,root,p,p);
-        }
+}
+
+/* Keep the existing initial-height sort across false planes and volume
+ * caps, then promote only faces that must be nested inside a finer
+ * same-facing cap. With the off-map partitions, the coarse tier is
+ * visited outside the fine subtree; independent unsorted tiers can
+ * draw a distant cap over a nearer one. Floors and ceilings are
+ * considered separately (ascending floor Z, descending ceiling Z).
+ * Wall-only owners and standalone bands remain at the physical tier.
+ * The original clip directives are never modified. */
+static GridPlan make_grid_plan(int o,Group *g) {
+    VolumeSet *vols=&ctx->volumes[o];
+    GridPlan plan={0};
+    int i,j,limit=(g?g->no:0)+2*vols->n,last[3]={0,0,0};
+    plan.max_density=is_receptor(o)?ctx->density[o]:LEGACY_DENSITY;
+    plan.active[plan.max_density]=1;
+    if(!limit)return plan;
+    ctx->grid_caps=checked((size_t)limit*sizeof(*ctx->grid_caps));
+    plan.caps=ctx->grid_caps;
+    if(g)for(i=0;i<g->no;i++){
+        int owner=g->order[i];
+        plan.caps[plan.n++]=(GridCap){owner,cap_rank(owner),0};
     }
-    /* Traverse caps before blanket false planes, high to low. Each cap
-       polygon is emitted only in its own receptor's physical footprint. */
-    for(i=0;i<ctx->volumes[owner].n;i++){
-        Volume v=ctx->volumes[owner].v[i];
-        if(AT(ctx->sec,raw_sector_t,v.bottom).ceiling_index!=BLANK){
-            k=emit_leaf(p,v.bottom,old,1,edge);
-            root=node(ctx->split,0,0,256,k,root,p,p);
-        }
-        if(AT(ctx->sec,raw_sector_t,v.top).floor_index!=BLANK){
-            k=emit_leaf(p,v.top,old,1,edge);
-            root=node(ctx->split,0,0,256,k,root,p,p);
-        }
+    for(i=0;i<vols->n;i++){
+        Volume v=vols->v[i];
+        if(visible_texture(AT(ctx->sec,raw_sector_t,v.bottom).ceiling_index))
+            plan.caps[plan.n++]=(GridCap){v.bottom,2,0};
+        if(visible_texture(AT(ctx->sec,raw_sector_t,v.top).floor_index))
+            plan.caps[plan.n++]=(GridCap){v.top,1,0};
     }
-    /* The local physical wall also borders any volume caps in this receptor.
-       Traverse it before ALL horizontal donors, not just the false-plane stack. */
-    if(g&&ctx->localowner[owner]>=0&&has_wall_edge(p,ctx->localowner[owner],edge)){
-        k=emit_leaf(p,ctx->localowner[owner],old,1,edge);
+    /* Stable sort: preserve authored tie order for coincident faces. */
+    for(i=1;i<plan.n;i++){
+        GridCap cap=plan.caps[i];j=i;
+        while(j&&cap_compare(plan.caps[j-1].owner,cap.owner)>0){
+            plan.caps[j]=plan.caps[j-1];j--;
+        }
+        plan.caps[j]=cap;
+    }
+    for(i=0;i<plan.n;i++){
+        GridCap *cap=&plan.caps[i];
+        int d=plan.max_density;
+        if(cap->rank){
+            int source=ctx->sector_source[cap->owner];
+            if(source<0||source>=metadata_sectors)fail("invalid cap density source");
+            d=clip_density[source];
+            if(d<last[cap->rank])d=last[cap->rank];
+            last[cap->rank]=d;
+        }
+        if(d>plan.max_density)fail("cap density exceeds physical tier");
+        cap->density=d;
+        plan.active[d]=1;
+    }
+    return plan;
+}
+static int append_grid_caps(const Poly *p,int old,int *edge,
+                            const GridPlan *plan,int density,int root) {
+    int i,k;
+    for(i=plan->n-1;i>=0;i--){
+        GridCap cap=plan->caps[i];
+        if(cap.density!=density)continue;
+        if(!cap.rank&&!has_wall_edge(p,cap.owner,edge))continue;
+        k=emit_leaf(p,cap.owner,old,1,edge);
         root=node(ctx->split,0,0,256,k,root,p,p);
     }
+    return root;
+}
+static int append_grid_bands(const Poly *p,int old,int *edge,int root) {
+    int i,j,k;
     if(ctx->bandhead){
         for(i=0;i<p->n;i++)if(edge[i]>=0){
             raw_seg_t s=ctx->oldseg[edge[i]];
@@ -1270,10 +1387,16 @@ static int cell(const Poly *p,int old,int owner,Group *g) {
     }
     return root;
 }
-static int grid(const Poly *p,int old,int o,Group *g) {
-    raw_bbox_t b=bbox(p);int axis,k;
+/* Subdivide coarse-to-fine on the same aligned power-of-two grid.
+ * Only the finest tier emits genuine gameplay cells. Coarser render
+ * leaves wrap the completed finer subtree; nothing changes the physical
+ * lookup branch or adds to BLOCKMAP. When all densities are equal this
+ * is exactly the original shared-grid traversal. */
+static int grid(const Poly *p,int old,int o,Group *g,const GridPlan *plan,int density) {
+    raw_bbox_t b=bbox(p);int axis,k,edge[MAX_POLY],root;
+    int spacing=density?(256>>density):0;
     if(cur_comms->cancelled)fail("build cancelled");
-    if(!g&&!ctx->volumes[o].n){
+    if(spacing&&!g&&!ctx->volumes[o].n){
         raw_subsec_t src=ctx->oldss[old];int i,j,visible=0;
         for(i=0;i<p->n&&!visible;i++)for(j=src.first;j<src.first+src.num;j++){
             raw_seg_t seg=ctx->oldseg[j];int w;
@@ -1283,21 +1406,49 @@ static int grid(const Poly *p,int old,int o,Group *g) {
                 }
             if(visible)break;
         }
-        if(!visible)return cell(p,old,o,NULL);
+        if(!visible)spacing=0;
     }
-    for(k=0;k<2;k++){
+    if(spacing)for(k=0;k<2;k++){
         int lo,hi,cut,r,l;Poly rp,lp;
         axis=(b.maxy-b.miny>b.maxx-b.minx)?1:0;axis^=k;
         lo=axis?b.miny:b.minx;hi=axis?b.maxy:b.maxx;
-        cut=(int)floor(((lo+hi)/2.)/GRID)*GRID;
-        if(cut<=lo)cut=(int)floor(lo/(double)GRID)*GRID+GRID;
+        cut=(int)floor(((lo+hi)/2.)/spacing)*spacing;
+        if(cut<=lo)cut=(int)floor(lo/(double)spacing)*spacing+spacing;
         if(cut>=hi)continue;
         splitpoly(p,axis,cut,&rp,&lp);
         if(rp.n<3||lp.n<3||area(&rp)<=1e-10||area(&lp)<=1e-10)continue;
-        r=grid(&rp,old,o,g);l=grid(&lp,old,o,g);
+        r=grid(&rp,old,o,g,plan,density);
+        l=grid(&lp,old,o,g,plan,density);
         return axis?node(0,cut,256,0,r,l,&rp,&lp):node(cut,0,0,256,r,l,&rp,&lp);
     }
-    return cell(p,old,o,g);
+    if(density==plan->max_density){
+        region_edges(p,old,edge);
+        root=emit_leaf(p,o,old,0,edge);
+        root=append_grid_caps(p,old,edge,plan,density,root);
+        return append_grid_bands(p,old,edge,root);
+    }
+    for(k=density+1;k<=plan->max_density&&!plan->active[k];k++);
+    if(k>plan->max_density)fail("missing physical grid tier");
+    root=grid(p,old,o,g,plan,k);
+    region_edges(p,old,edge);
+    return append_grid_caps(p,old,edge,plan,density,root);
+}
+static int region(const Poly *p,int old,int o,Group *g) {
+    GridPlan plan=make_grid_plan(o,g);
+    int root,edge[MAX_POLY],d,k;
+    for(d=0;d<plan.max_density&&!plan.active[d];d++);
+    root=grid(p,old,o,g,&plan,d);
+    free(ctx->grid_caps);ctx->grid_caps=NULL;
+    region_edges(p,old,edge);
+    if(ctx->backing[o]>=0){
+        k=emit_leaf(p,ctx->backing[o],old,1,edge);
+        root=node(ctx->split,0,0,256,k,root,p,p);
+    }
+    if(g&&ctx->localowner[o]>=0&&has_wall_edge(p,ctx->localowner[o],edge)){
+        k=emit_leaf(p,ctx->localowner[o],old,1,edge);
+        root=node(ctx->split,0,0,256,k,root,p,p);
+    }
+    return root;
 }
 static int readword(int pos) {
     const unsigned char *p=ctx->oldleaf+pos;
@@ -1333,7 +1484,7 @@ static int tree(int idx,int depth) {
                 if(p.n<3||area(&p)<=0)fail("invalid standalone wall polygon winding");
                 for(i=s.first;i<s.first+s.num;i++)if(segowner(ctx->oldseg[i])!=o)
                     fail("mixed standalone wall sector ownership");
-                return grid(&p,old,o,NULL);
+                return region(&p,old,o,NULL);
             }
             t.first=ctx->seg.n;t.num=s.num;
             for(i=0;i<s.num;i++)append(&ctx->seg,&ctx->oldseg[s.first+i]);
@@ -1351,7 +1502,7 @@ static int tree(int idx,int depth) {
         if(p.n>1&&same(p.p[0],p.p[p.n-1]))p.n--;
         if(p.n<3||area(&p)<=0)fail("invalid source polygon winding");
         for(i=s.first;i<s.first+s.num;i++)if(segowner(ctx->oldseg[i])!=o)fail("mixed physical sector ownership; check map geometry");
-        return grid(&p,old,o,&ctx->groups[ctx->membership[o]]);
+        return region(&p,old,o,&ctx->groups[ctx->membership[o]]);
     } else {
         raw_node_t n;
         if(idx>=ctx->oldnodes)fail("invalid source node");
@@ -1419,6 +1570,10 @@ void FalseSurfaceClearRecovery(void) {
     int i;
     for(i=0;i<REC_COUNT;i++){free(original[i].data);original[i].data=NULL;original[i].len=ABSENT;}
     recovery_captured=0;
+    free(clip_density);clip_density=NULL;
+    free(blind_sector);blind_sector=NULL;
+    free(line_options);line_options=NULL;
+    metadata_sectors=metadata_lines=0;
 }
 static glbsp_ret_e rec_error(const char *why) {
     SetErrorMsg("ENHANCED recovery (%s): %s",GetLevelName(),why);
@@ -1578,6 +1733,78 @@ done:
     return result;
 }
 
+/* Non-geometry directives are read before GetLinedefs/GetSectors so the
+ * legacy algorithms can honor them without altering native flag words or
+ * specials. Hex UTF-8 labels are opaque to the node builder. */
+static int option_index(const char *word,int limit) {
+    char *end;long n;
+    errno=0;n=strtol(word,&end,10);
+    return errno||end==word||*end||n<0||n>=limit?-1:(int)n;
+}
+static glbsp_ret_e read_metadata_options(lump_t *meta) {
+    lump_t *sl=FindLevelLump("SECTORS"),*ll=FindLevelLump("LINEDEFS"),*tl=FindLevelLump("THINGS");
+    char *copy=NULL,*line,*next;
+    unsigned char *seen_sec=NULL,*seen_line=NULL,*seen_thing=NULL;
+    int things=tl?tl->length/14:0,ns,nl,i;
+    const char *error="invalid metadata directive";
+    if(!sl||!ll||sl->length<0||ll->length<0||
+       sl->length%sizeof(raw_sector_t)||ll->length%sizeof(raw_linedef_t)||
+       meta->length<=0||!meta->data)return rec_error(error);
+    ns=sl->length/sizeof(raw_sector_t);nl=ll->length/sizeof(raw_linedef_t);
+    if(ns>32767||nl>65534)return rec_error("source geometry exceeds index limits");
+    for(i=0;i<meta->length;i++)if(!((const unsigned char *)meta->data)[i]||((const unsigned char *)meta->data)[i]>=128)
+        return rec_error("metadata must be ASCII");
+    clip_density=malloc(ns?ns:1);blind_sector=calloc(ns?ns:1,1);line_options=calloc(nl?nl:1,1);
+    seen_sec=calloc(ns?ns:1,1);seen_line=calloc(nl?nl:1,1);seen_thing=calloc(things?things:1,1);
+    copy=malloc((size_t)meta->length+1);
+    if(!clip_density||!blind_sector||!line_options||!seen_sec||!seen_line||!seen_thing||!copy){
+        error="out of memory reading metadata";goto done;
+    }
+    memset(clip_density,LEGACY_DENSITY,ns);
+    metadata_sectors=ns;metadata_lines=nl;
+    memcpy(copy,meta->data,meta->length);copy[meta->length]=0;
+    for(line=copy;line;line=next){
+        char *w[5],*p,*comment;int n=0,a,b;
+        next=strchr(line,'\n');if(next)*next++=0;
+        comment=strchr(line,'#');if(comment)*comment=0;
+        for(p=line;*p;){
+            while(isspace((unsigned char)*p))p++;
+            if(!*p)break;
+            if(n==5)goto done;
+            w[n++]=p;
+            while(*p&&!isspace((unsigned char)*p))p++;
+            if(*p)*p++=0;
+        }
+        if(!n)continue;
+        if(!strcmp(w[0],"clip")){
+            if(n!=3||(a=option_index(w[1],ns))<0||(b=option_index(w[2],8))<0||(seen_sec[a]&1))goto done;
+            seen_sec[a]|=1;clip_density[a]=b;
+        }else if(!strcmp(w[0],"blind")){
+            if(n!=2||(a=option_index(w[1],ns))<0||blind_sector[a])goto done;
+            blind_sector[a]=1;
+        }else if(!strcmp(w[0],"noblockmap")||!strcmp(w[0],"mergesides")){
+            int bit=!strcmp(w[0],"noblockmap")?ENH_NO_BLOCKMAP:ENH_MERGE_SIDES;
+            if(n!=2||(a=option_index(w[1],nl))<0||(line_options[a]&bit))goto done;
+            line_options[a]|=bit;
+        }else if(!strcmp(w[0],"label")){
+            unsigned char *seen;int bound;size_t len;
+            if(n!=4)goto done;
+            if(!strcmp(w[1],"sector")){seen=seen_sec;bound=ns;}
+            else if(!strcmp(w[1],"line")){seen=seen_line;bound=nl;}
+            else if(!strcmp(w[1],"thing")){seen=seen_thing;bound=things;}
+            else goto done;
+            if((a=option_index(w[2],bound))<0||(seen[a]&2))goto done;
+            len=strlen(w[3]);if(!len||(len&1))goto done;
+            for(p=w[3];*p;p++)if(!isxdigit((unsigned char)*p))goto done;
+            seen[a]|=2;
+        }
+    }
+    error=NULL;
+done:
+    free(copy);free(seen_sec);free(seen_line);free(seen_thing);
+    return error?rec_error(error):GLBSP_E_OK;
+}
+
 /* Verify the complete envelope AND current baked geometry before restoring.
  * Refuse stale compiled geometry rather than silently discarding edits. */
 static glbsp_ret_e restore_recovery(lump_t *meta) {
@@ -1694,11 +1921,19 @@ static void compile(lump_t *meta) {
     ctx->visited=checked(ctx->oldsecs);ctx->vertexhash=checked(65536*sizeof(int));
     ctx->localowner=checked(ctx->oldsecs*sizeof(int));ctx->solidback=checked(ctx->oldsecs*sizeof(int));
     ctx->anchor=checked(32768*sizeof(int));
+    ctx->sector_source=checked(32768*sizeof(int));
+    for(i=0;i<32768;i++)ctx->sector_source[i]=-1;
+    for(i=0;i<ctx->oldsecs;i++)ctx->sector_source[i]=i;
     ctx->physical_alias=checked(ctx->oldlines*sizeof(int));
     for(i=0;i<ctx->oldlines;i++)ctx->physical_alias[i]=-1;
     for(i=0;i<ctx->oldsecs;i++)ctx->membership[i]=ctx->localowner[i]=ctx->solidback[i]=-1;
     for(i=0;i<32768;i++)ctx->anchor[i]=-1;
     parse_fs2(meta);
+    if(!ctx->ng&&!ctx->wallrefs.n&&!ctx->nvolumes){
+        write_recovery(meta,counts);
+        PrintMsg("ENHANCED: saved metadata (no surface geometry)\n");
+        return;
+    }
     validate_groups();
     find_mixed_bands();
     for(i=0;i<ctx->oldverts;i++){
@@ -1716,7 +1951,9 @@ static void compile(lump_t *meta) {
     ctx->anchor_v1=vertex((Point){ctx->ax,-8});ctx->anchor_v2=vertex((Point){ctx->ax,8});
     make_donors();
     make_volumes();
+    volume_backing_walls();
     make_bands();
+    prepare_backing();
     /* An invisible/empty wall donation is a harmless no-op, not invalid geometry. */
     for(i=0;i<ctx->wallrefs.n;i++){
         WallRef r=AT(ctx->wallrefs,WallRef,i);
@@ -1753,6 +1990,13 @@ static void compile(lump_t *meta) {
          size_t old=(size_t)a*ctx->oldsecs+b,now=(size_t)a*ctx->sec.n+b;
          if(old/8<(size_t)oldreject&&(reject[old/8]&(1<<(old%8))))ctx->reject[now/8]|=1<<(now%8);
      }
+     /* Include the explicitly blind original sectors and their generated
+        render clones. The native special 999 remains independently valid. */
+     for(a=0;a<ctx->sec.n;a++)if(EnhancedBlind(ctx->sector_source[a]))
+         for(b=0;b<ctx->sec.n;b++)if(a!=b){
+             size_t x=(size_t)a*ctx->sec.n+b,y=(size_t)b*ctx->sec.n+a;
+             ctx->reject[x/8]|=1<<(x%8);ctx->reject[y/8]|=1<<(y%8);
+         }
      AppendLevelLump(CreateLevelLump("REJECT"),ctx->reject,(bits+7)/8);}
     put("VERTEXES",&ctx->vert);put("LINEDEFS",&ctx->line);put("SIDEDEFS",&ctx->side);put("SECTORS",&ctx->sec);
     put("SEGS",&ctx->seg);put("SSECTORS",&ctx->ss);put("LEAFS",&ctx->leaf);put("NODES",&ctx->node);
@@ -1778,6 +2022,8 @@ glbsp_ret_e FalseSurfaceCheck(void) {
     {
         glbsp_ret_e ret=capture_recovery();
         if(ret!=GLBSP_E_OK)return ret;
+        ret=read_metadata_options(l);
+        if(ret!=GLBSP_E_OK)return ret;
         return normalize_control_outlines(l);
     }
 }
@@ -1798,7 +2044,7 @@ glbsp_ret_e FalseSurfaceBuild(void) {
     free(ctx->vert.p);free(ctx->line.p);free(ctx->side.p);free(ctx->sec.p);free(ctx->seg.p);free(ctx->ss.p);
     free(ctx->leaf.p);free(ctx->node.p);free(ctx->walls.p);free(ctx->leafpos);free(ctx->membership);
     free(ctx->slide_angles);free(ctx->physical_alias);free(ctx->anchor);free(ctx->localowner);free(ctx->solidback);free(ctx->meta);free(ctx->reject);
-    free(ctx->visited);free(ctx->vertexhash);
+    free(ctx->visited);free(ctx->vertexhash);free(ctx->sector_source);free(ctx->backing);free(ctx->density);free(ctx->grid_caps);
     {int i;
         if(ctx->refs)for(i=0;i<ctx->oldsecs;i++)free(ctx->refs[i].ref);
         if(ctx->volumes)for(i=0;i<ctx->oldsecs;i++)free(ctx->volumes[i].v);

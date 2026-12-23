@@ -66,6 +66,7 @@
 
 #include "reject.h"
 #include "level.h"
+#include "false_surface.h"
 #include "node.h"
 #include "seg.h"
 #include "structs.h"
@@ -1803,7 +1804,7 @@ void PutReject(void)
   {
     sector_t *vs = LookupSector(view);
 
-    if (vs->special != SPECIAL_BLIND) continue;
+    if (vs->special != SPECIAL_BLIND && !EnhancedBlind(view)) continue;
 
     for (target = 0; target < rej_sectors; target++)
     {

@@ -37,6 +37,7 @@
 #include "analyze.h"
 #include "blockmap.h"
 #include "level.h"
+#include "false_surface.h"
 #include "node.h"
 #include "reject.h"
 #include "seg.h"
@@ -400,7 +401,7 @@ static int LineChangesSidedefTexture(const linedef_t *line)
 // never merged when any of the lines are scrollers/switches/tagged lines.
 static void SetSidedefMergeInfo(sidedef_t *side, const linedef_t *line)
 {
-  if (line->specials[1] & LINEFLAG_COMB_SIDEDEF)
+  if ((line->specials[1] & LINEFLAG_COMB_SIDEDEF) || EnhancedMergeSides(line->source_index))
   {
     // immorpher: force the merger of sidedefs if flagged
     if (side->merge_side != 1)
@@ -462,6 +463,7 @@ void GetLinedefs(void)
     end->ref_count++;
 
     line = NewLinedef();
+    line->source_index = i;
 
     line->start = start;
     line->end   = end;
@@ -1059,4 +1061,26 @@ void SaveLevel(node_t *root_node)
 
   if (!cur_info->no_reject || !FindLevelLump("REJECT"))
     PutReject();
+  else
+  {
+    int a, b;
+    lump_t *lump = FindLevelLump("REJECT");
+    size_t size = ((size_t)num_sectors * num_sectors + 7) / 8;
+    /* Respect -xr: retain existing visibility except for explicit new
+       metadata exclusions. A wrong-sized matrix needs a normal rebuild. */
+    for (a = 0; a < num_sectors; a++)
+      if (EnhancedBlind(a)) break;
+    if (a < num_sectors)
+    {
+      if ((size_t)lump->length != size || !lump->data) PutReject();
+      else for (; a < num_sectors; a++) if (EnhancedBlind(a))
+        for (b = 0; b < num_sectors; b++) if (a != b)
+        {
+          size_t x = (size_t)a * num_sectors + b;
+          size_t y = (size_t)b * num_sectors + a;
+          ((unsigned char *)lump->data)[x >> 3] |= 1 << (x & 7);
+          ((unsigned char *)lump->data)[y >> 3] |= 1 << (y & 7);
+        }
+    }
+  }
 }
