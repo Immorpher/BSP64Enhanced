@@ -28,7 +28,7 @@
 #define MAX_POLY 256
 /* Legacy FS2 maps which lack a clip record keep the original 8-unit grid. */
 #define LEGACY_DENSITY 5
-static unsigned char *clip_density, *blind_sector, *line_options;
+static unsigned char *clip_top, *clip_bottom, *blind_sector, *line_options;
 static int metadata_sectors, metadata_lines;
 #define ENH_NO_BLOCKMAP 1
 #define ENH_MERGE_SIDES 2
@@ -742,6 +742,10 @@ static void volume_solid_wall(int li,int flip,int owner) {
     l.start=flip?l.end:l.start;
     l.end=flip?AT(ctx->line,raw_linedef_t,li).start:l.end;
     l.flags&=~LINEFLAG_TWO_SIDED;
+    /* This independently drawn, one-sided wall alias must not close the
+     * occlusion columns before the physical floor/ceiling backing leaf
+     * is visited. Keep the authored wall and its flags unchanged. */
+    l.flags|=LINEFLAG_NO_OCCLUSION;
     l.textureflags|=LINEFLAG_NO_BLOCKMAP;
     if(flip)l.renderflags&=~FS_WALL_SCROLL;
     side.sector=local;l.sidedef1=append(&ctx->side,&side);l.sidedef2=NIL;
@@ -1157,6 +1161,9 @@ static int cap_compare(int a,int b) {
 }
 /* The physical cells retain the finest requested density on each receptor.
  * The render cap grid plan can terminate individual faces earlier. */
+static int donor_density(int source) {
+    return maxheight(clip_top[source],clip_bottom[source]);
+}
 static void prepare_backing(void) {
     int i,j;
     ctx->backing=checked((size_t)ctx->oldsecs*sizeof(int));
@@ -1166,11 +1173,11 @@ static void prepare_backing(void) {
         ctx->backing[i]=-1;
         if(!is_receptor(i))continue;
         for(j=0;j<ctx->refs[i].n;j++){
-            int d=clip_density[ctx->refs[i].ref[j].donor];
+            int d=donor_density(ctx->refs[i].ref[j].donor);
             if(d>ctx->density[i])ctx->density[i]=d;
         }
         for(j=0;j<ctx->volumes[i].n;j++){
-            int d=clip_density[ctx->volumes[i].v[j].donor];
+            int d=donor_density(ctx->volumes[i].v[j].donor);
             if(d>ctx->density[i])ctx->density[i]=d;
         }
         ctx->backing[i]=sector(i,old.floor_h,old.ceil_h,old.floor_index,old.ceiling_index);
@@ -1307,13 +1314,16 @@ static void region_edges(const Poly *p,int old,int *edge) {
  * visited outside the fine subtree; independent unsorted tiers can
  * draw a distant cap over a nearer one. Floors and ceilings are
  * considered separately (ascending floor Z, descending ceiling Z).
- * Wall-only owners and standalone bands remain at the physical tier.
+ * Blank-flat wall owners and standalone bands use the original local
+ * polygon, outside the entire cap hierarchy. This avoids wall/cap
+ * interleaving across cells and does not require additional wall grids.
  * The original clip directives are never modified. */
 static GridPlan make_grid_plan(int o,Group *g) {
     VolumeSet *vols=&ctx->volumes[o];
     GridPlan plan={0};
     int i,j,limit=(g?g->no:0)+2*vols->n,last[3]={0,0,0};
-    plan.max_density=is_receptor(o)?ctx->density[o]:LEGACY_DENSITY;
+    plan.max_density=is_receptor(o)?ctx->density[o]:0;
+    plan.active[0]=1;
     plan.active[plan.max_density]=1;
     if(!limit)return plan;
     ctx->grid_caps=checked((size_t)limit*sizeof(*ctx->grid_caps));
@@ -1339,11 +1349,11 @@ static GridPlan make_grid_plan(int o,Group *g) {
     }
     for(i=0;i<plan.n;i++){
         GridCap *cap=&plan.caps[i];
-        int d=plan.max_density;
+        int d=0;
         if(cap->rank){
             int source=ctx->sector_source[cap->owner];
             if(source<0||source>=metadata_sectors)fail("invalid cap density source");
-            d=clip_density[source];
+            d=cap->rank==1?clip_top[source]:clip_bottom[source];
             if(d<last[cap->rank])d=last[cap->rank];
             last[cap->rank]=d;
         }
@@ -1425,13 +1435,14 @@ static int grid(const Poly *p,int old,int o,Group *g,const GridPlan *plan,int de
         region_edges(p,old,edge);
         root=emit_leaf(p,o,old,0,edge);
         root=append_grid_caps(p,old,edge,plan,density,root);
-        return append_grid_bands(p,old,edge,root);
+        return density==0?append_grid_bands(p,old,edge,root):root;
     }
     for(k=density+1;k<=plan->max_density&&!plan->active[k];k++);
     if(k>plan->max_density)fail("missing physical grid tier");
     root=grid(p,old,o,g,plan,k);
     region_edges(p,old,edge);
-    return append_grid_caps(p,old,edge,plan,density,root);
+    root=append_grid_caps(p,old,edge,plan,density,root);
+    return density==0?append_grid_bands(p,old,edge,root):root;
 }
 static int region(const Poly *p,int old,int o,Group *g) {
     GridPlan plan=make_grid_plan(o,g);
@@ -1570,7 +1581,8 @@ void FalseSurfaceClearRecovery(void) {
     int i;
     for(i=0;i<REC_COUNT;i++){free(original[i].data);original[i].data=NULL;original[i].len=ABSENT;}
     recovery_captured=0;
-    free(clip_density);clip_density=NULL;
+    free(clip_top);clip_top=NULL;
+    free(clip_bottom);clip_bottom=NULL;
     free(blind_sector);blind_sector=NULL;
     free(line_options);line_options=NULL;
     metadata_sectors=metadata_lines=0;
@@ -1754,13 +1766,14 @@ static glbsp_ret_e read_metadata_options(lump_t *meta) {
     if(ns>32767||nl>65534)return rec_error("source geometry exceeds index limits");
     for(i=0;i<meta->length;i++)if(!((const unsigned char *)meta->data)[i]||((const unsigned char *)meta->data)[i]>=128)
         return rec_error("metadata must be ASCII");
-    clip_density=malloc(ns?ns:1);blind_sector=calloc(ns?ns:1,1);line_options=calloc(nl?nl:1,1);
+    clip_top=malloc(ns?ns:1);clip_bottom=malloc(ns?ns:1);blind_sector=calloc(ns?ns:1,1);line_options=calloc(nl?nl:1,1);
     seen_sec=calloc(ns?ns:1,1);seen_line=calloc(nl?nl:1,1);seen_thing=calloc(things?things:1,1);
     copy=malloc((size_t)meta->length+1);
-    if(!clip_density||!blind_sector||!line_options||!seen_sec||!seen_line||!seen_thing||!copy){
+    if(!clip_top||!clip_bottom||!blind_sector||!line_options||!seen_sec||!seen_line||!seen_thing||!copy){
         error="out of memory reading metadata";goto done;
     }
-    memset(clip_density,LEGACY_DENSITY,ns);
+    memset(clip_top,LEGACY_DENSITY,ns);
+    memset(clip_bottom,LEGACY_DENSITY,ns);
     metadata_sectors=ns;metadata_lines=nl;
     memcpy(copy,meta->data,meta->length);copy[meta->length]=0;
     for(line=copy;line;line=next){
@@ -1777,8 +1790,11 @@ static glbsp_ret_e read_metadata_options(lump_t *meta) {
         }
         if(!n)continue;
         if(!strcmp(w[0],"clip")){
-            if(n!=3||(a=option_index(w[1],ns))<0||(b=option_index(w[2],8))<0||(seen_sec[a]&1))goto done;
-            seen_sec[a]|=1;clip_density[a]=b;
+            int bottom;
+            if((n!=3&&n!=4)||(a=option_index(w[1],ns))<0||(b=option_index(w[2],8))<0||(seen_sec[a]&1))goto done;
+            bottom=n==4?option_index(w[3],8):b;
+            if(bottom<0)goto done;
+            seen_sec[a]|=1;clip_top[a]=b;clip_bottom[a]=bottom;
         }else if(!strcmp(w[0],"blind")){
             if(n!=2||(a=option_index(w[1],ns))<0||blind_sector[a])goto done;
             blind_sector[a]=1;
