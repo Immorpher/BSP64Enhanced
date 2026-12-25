@@ -19,6 +19,7 @@
 //------------------------------------------------------------------------
 
 #include "system.h"
+#include "false_surface.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -575,6 +576,10 @@ void DetectOverlappingLines(void)
         linedef_t *A = lev_linedefs[array[i]];
         linedef_t *B = lev_linedefs[array[j]];
 
+        // Collision-only geometry must never displace a visible boundary.
+        if (EnhancedNoBsp(A->source_index) || EnhancedNoBsp(B->source_index))
+          continue;
+
         // found an overlap !
         B->overlap = A->overlap ? A->overlap : A;
 
@@ -647,6 +652,9 @@ void CalculateWallTips(void)
   for (i=0; i < num_linedefs; i++)
   {
     linedef_t *line = lev_linedefs[i];
+
+    if (EnhancedNoBsp(line->source_index))
+      continue;
 
     if (line->self_ref && cur_info->skip_self_ref)
       continue;

@@ -856,6 +856,28 @@ void PutSegs(void)
     InternalError("PutSegs miscounted (%d != %d)", count,
       num_complete_seg);
 
+  // The engine initializes a linedef's sliding angle from SEGS. Append
+  // a full-length initializer after all drawable subsector ranges.
+  for (i=0; i < num_linedefs; i++)
+  {
+    linedef_t *line = LookupLinedef(i);
+    raw_seg_t raw;
+    vertex_t *a = line->start, *b = line->end;
+    if (!EnhancedNoBsp(line->source_index) || line->zero_len ||
+        (!line->right && !line->left))
+      continue;
+    if (count >= 65534) { MarkHardFailure(LIMIT_SEGS); break; }
+    if (!line->right) { a = line->end; b = line->start; }
+    raw.start = UINT16(VertexIndex16Bit(a));
+    raw.end = UINT16(VertexIndex16Bit(b));
+    raw.angle = UINT16(TransformAngle(UtilComputeAngle(b->x-a->x,b->y-a->y)));
+    raw.linedef = UINT16(line->index);
+    raw.flip = UINT16(line->right ? 0 : 1);
+    raw.dist = 0;
+    AppendLevelLump(lump, &raw, sizeof(raw));
+    count++;
+  }
+
   if (count > 65534)
     MarkHardFailure(LIMIT_SEGS);
   else if (count > 32767)

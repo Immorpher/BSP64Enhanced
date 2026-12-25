@@ -48,6 +48,7 @@
 //------------------------------------------------------------------------
 
 #include "system.h"
+#include "false_surface.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1567,6 +1568,7 @@ static void BuildTable(void)
     const pt_t *s = end_pt[2*i];
     const pt_t *e = end_pt[2*i+1];
 
+    if (EnhancedNoBsp(L->source_index)) continue; // not a BSP sight boundary
     if (s == e) continue;         // zero length
 
     // like the engine, a line lets sight through when it has a back

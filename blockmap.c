@@ -505,6 +505,12 @@ static int BlockLineRemoval(linedef_t *L)
 {
   sector_t *sec1, *sec2;
 
+  // Keep collision-only lines, even when their two sides have equal heights.
+  // Explicit No Blockmap takes precedence over No BSP and -nb.
+  if (EnhancedNoBsp(L->source_index))
+    return ((L->specials[1] & LINEFLAG_NO_BLOCKMAP) ||
+            EnhancedNoBlockmap(L->source_index)) ? 1 : 0;
+
   if (cur_info->no_block_rem)
     return 0;
 

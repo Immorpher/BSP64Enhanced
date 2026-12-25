@@ -25,13 +25,15 @@
 
 #define BLANK 58801
 #define NONE 111
+#define FS_LIQUID 0x0004u
 #define MAX_POLY 256
 /* Legacy FS2 maps which lack a clip record keep the original 8-unit grid. */
 #define LEGACY_DENSITY 5
-static unsigned char *clip_top, *clip_bottom, *blind_sector, *line_options;
+static unsigned char *clip_top, *clip_bottom, *blind_sector, *noflats_sector, *line_options;
 static int metadata_sectors, metadata_lines;
 #define ENH_NO_BLOCKMAP 1
 #define ENH_MERGE_SIDES 2
+#define ENH_NO_BSP 4
 
 int EnhancedBlind(int sector) {
     return sector>=0 && sector<metadata_sectors && blind_sector[sector];
@@ -41,6 +43,12 @@ int EnhancedNoBlockmap(int line) {
 }
 int EnhancedMergeSides(int line) {
     return line>=0 && line<metadata_lines && (line_options[line]&ENH_MERGE_SIDES);
+}
+int EnhancedNoBsp(int line) {
+    return line>=0 && line<metadata_lines && (line_options[line]&ENH_NO_BSP);
+}
+int EnhancedNoFlats(int sector) {
+    return sector>=0 && sector<metadata_sectors && noflats_sector[sector];
 }
 #define NIL 65535
 #define LEAF 32768
@@ -362,13 +370,17 @@ static void parse_fs2(lump_t *l) {
             if(a==b)fail("a linedef cannot receive its own wall");
             rc=ctx->source_to_line[a];
             if(rc<0||ctx->source_to_line[b]<0)fail("referenced linedef was pruned (zero length)");
+            if(EnhancedNoBsp(a)){
+                PrintWarn("ENHANCED: No BSP receptor %d has no drawable wall edge\n",a);
+                continue;
+            }
             for(k=ctx->wallhead[rc];k>=0;k=AT(ctx->wallrefs,WallRef,k).next)
                 if(AT(ctx->wallrefs,WallRef,k).donor==b)fail("duplicate wall relationship");
             ref=(WallRef){rc,b,ctx->wallhead[rc],0,0};
             ctx->wallhead[rc]=append(&ctx->wallrefs,&ref);
         }else if(!strcmp(w[0],"clip")||!strcmp(w[0],"blind")||
                  !strcmp(w[0],"noblockmap")||!strcmp(w[0],"mergesides")||
-                 !strcmp(w[0],"label")) {
+                 !strcmp(w[0],"noflats")||!strcmp(w[0],"nobsp")||!strcmp(w[0],"label")) {
             /* Validated and indexed by read_metadata_options before normal BSP. */
         }else fail("unknown FS2 directive");
     }
@@ -392,6 +404,7 @@ static void parse_fs2(lump_t *l) {
        Disjoint pools stay independent even if they use the same donors. */
     for(i=0;i<ctx->oldlines;i++){
         raw_linedef_t l=AT(ctx->line,raw_linedef_t,i);
+        if(EnhancedNoBsp(LookupLinedef(i)->source_index))continue;
         a=sideowner(l,0);b=sideowner(l,1);
         if(a<0||b<0)continue;
         if(a>=ctx->oldsecs||b>=ctx->oldsecs)fail("invalid physical sector reference");
@@ -455,6 +468,7 @@ static void find_mixed_bands(void) {
     int i,flip,k;
     for(i=0;i<ctx->oldlines;i++){
         raw_linedef_t l=AT(ctx->line,raw_linedef_t,i);
+        if(EnhancedNoBsp(LookupLinedef(i)->source_index))continue;
         int a=sideowner(l,0),b=sideowner(l,1);
         if(a>=ctx->oldsecs||b>=ctx->oldsecs)fail("invalid physical sector reference");
         int mixed=(a>=0&&(ctx->membership[a]>=0||ctx->volumes[a].n))||
@@ -556,7 +570,11 @@ static Point point(int i) {
 static int sector(int templ,int f,int c,int ft,int ct) {
     raw_sector_t s=AT(ctx->sec,raw_sector_t,templ);
     s.floor_h=f;s.ceil_h=c;s.floor_index=ft;s.ceiling_index=ct;
-    /* All tags, specials, flags and colors survive on the render owner. */
+    /* Preserve native properties, except the liquid effect on a deliberately
+       blank helper floor. The engine draws floorpic+1 before floorpic for
+       liquids: BLANK+1 is a real unrelated texture, not a blank surface.
+       Do not let underside or wall-only leaves introduce that extra plane. */
+    if(!visible_texture(ft))s.flag &= ~FS_LIQUID;
     ctx->sector_source[ctx->sec.n]=ctx->sector_source[templ];
     return append(&ctx->sec,&s);
 }
@@ -815,6 +833,7 @@ static void make_volumes(void) {
     }
     for(i=0;i<ctx->oldlines;i++){
         raw_linedef_t l=AT(ctx->line,raw_linedef_t,i);
+        if(EnhancedNoBsp(LookupLinedef(i)->source_index))continue;
         int owners[2]={sideowner(l,0),sideowner(l,1)};
         for(flip=0;flip<2;flip++){
             int inside=owners[flip],outside=owners[1-flip];
@@ -881,6 +900,7 @@ static void make_bands(void) {
     if(!ctx->wallhead)return;
     for(i=0;i<ctx->oldlines;i++)if(ctx->wallhead[i]>=0){
         raw_linedef_t l=AT(ctx->line,raw_linedef_t,i);
+        if(EnhancedNoBsp(LookupLinedef(i)->source_index))continue;
         int f=sideowner(l,0),b=sideowner(l,1);
         if(f>=ctx->oldsecs||b>=ctx->oldsecs)fail("invalid receptor sector");
         if(f>=0&&b>=0&&!(l.flags&LINEFLAG_TWO_SIDED))fail("receptor has two sidedefs but lacks the two-sided flag");
@@ -928,7 +948,16 @@ static void make_bands(void) {
                 add_band(i,flip,lo,hi,room.ceil_h,style,material);
             }
             last=ctx->walls.n;
-            if(first==last&&!ctx->mixed_band[i])continue;
+            if(first==last&&!ctx->mixed_band[i]){
+                /* A boundary with wall donors used entirely by volumes
+                 * has no standalone band, but its real step/soffit still
+                 * needs the same independent backing as an unlinked
+                 * volume boundary. Otherwise the physical leaf paints
+                 * that wall on top of the volume's horizontal caps. */
+                if(opp>=0&&ctx->volumes[own].n&&ctx->membership[own]<0)
+                    native_band_backing(i,flip,own,opp,receiver);
+                continue;
+            }
             if(native_middle) {
                 native_band_backing(i,flip,own,opp,receiver);
                 continue;
@@ -999,6 +1028,7 @@ static void make_donors(void) {
     }
     for(i=0;i<ctx->oldlines;i++){
         raw_linedef_t l=AT(ctx->line,raw_linedef_t,i);
+        if(EnhancedNoBsp(LookupLinedef(i)->source_index))continue;
         int owners[2]={sideowner(l,0),sideowner(l,1)};
         if(ctx->mixed_band[i])continue; /* native fills plus independent bands */
         for(s=0;s<2;s++){
@@ -1134,6 +1164,7 @@ static void volume_backing_walls(void) {
     int i,flip;
     for(i=0;i<ctx->oldlines;i++){
         raw_linedef_t l=AT(ctx->line,raw_linedef_t,i);
+        if(EnhancedNoBsp(LookupLinedef(i)->source_index))continue;
         int f=sideowner(l,0),b=sideowner(l,1);
         if(f<0||b<0||ctx->wallhead[i]>=0)continue;
         for(flip=0;flip<2;flip++){
@@ -1182,6 +1213,7 @@ static void prepare_backing(void) {
         }
         ctx->backing[i]=sector(i,old.floor_h,old.ceil_h,old.floor_index,old.ceiling_index);
         AT(ctx->sec,raw_sector_t,i).floor_index=BLANK;
+        AT(ctx->sec,raw_sector_t,i).flag &= ~FS_LIQUID;
         AT(ctx->sec,raw_sector_t,i).ceiling_index=BLANK;
     }
 }
@@ -1584,6 +1616,7 @@ void FalseSurfaceClearRecovery(void) {
     free(clip_top);clip_top=NULL;
     free(clip_bottom);clip_bottom=NULL;
     free(blind_sector);blind_sector=NULL;
+    free(noflats_sector);noflats_sector=NULL;
     free(line_options);line_options=NULL;
     metadata_sectors=metadata_lines=0;
 }
@@ -1694,6 +1727,7 @@ static glbsp_ret_e normalize_control_outlines(lump_t *meta) {
         int f=l.sidedef1<ns?sides[l.sidedef1].sector:-1;
         int back=l.sidedef2<ns?sides[l.sidedef2].sector:-1;
         if(f>=nsec||back>=nsec||l.start>=nv||l.end>=nv)goto done;
+        if(EnhancedNoBsp(i))continue;
         if(f>=0&&f==back&&(l.flags&LINEFLAG_TWO_SIDED)&&l.start!=l.end){
             count[f]++;head[f]=i;
         }else{
@@ -1766,10 +1800,10 @@ static glbsp_ret_e read_metadata_options(lump_t *meta) {
     if(ns>32767||nl>65534)return rec_error("source geometry exceeds index limits");
     for(i=0;i<meta->length;i++)if(!((const unsigned char *)meta->data)[i]||((const unsigned char *)meta->data)[i]>=128)
         return rec_error("metadata must be ASCII");
-    clip_top=malloc(ns?ns:1);clip_bottom=malloc(ns?ns:1);blind_sector=calloc(ns?ns:1,1);line_options=calloc(nl?nl:1,1);
+    clip_top=malloc(ns?ns:1);clip_bottom=malloc(ns?ns:1);blind_sector=calloc(ns?ns:1,1);noflats_sector=calloc(ns?ns:1,1);line_options=calloc(nl?nl:1,1);
     seen_sec=calloc(ns?ns:1,1);seen_line=calloc(nl?nl:1,1);seen_thing=calloc(things?things:1,1);
     copy=malloc((size_t)meta->length+1);
-    if(!clip_top||!clip_bottom||!blind_sector||!line_options||!seen_sec||!seen_line||!seen_thing||!copy){
+    if(!clip_top||!clip_bottom||!blind_sector||!noflats_sector||!line_options||!seen_sec||!seen_line||!seen_thing||!copy){
         error="out of memory reading metadata";goto done;
     }
     memset(clip_top,LEGACY_DENSITY,ns);
@@ -1798,8 +1832,12 @@ static glbsp_ret_e read_metadata_options(lump_t *meta) {
         }else if(!strcmp(w[0],"blind")){
             if(n!=2||(a=option_index(w[1],ns))<0||blind_sector[a])goto done;
             blind_sector[a]=1;
-        }else if(!strcmp(w[0],"noblockmap")||!strcmp(w[0],"mergesides")){
-            int bit=!strcmp(w[0],"noblockmap")?ENH_NO_BLOCKMAP:ENH_MERGE_SIDES;
+        }else if(!strcmp(w[0],"noflats")){
+            if(n!=2||(a=option_index(w[1],ns))<0||noflats_sector[a])goto done;
+            noflats_sector[a]=1;
+        }else if(!strcmp(w[0],"noblockmap")||!strcmp(w[0],"mergesides")||!strcmp(w[0],"nobsp")){
+            int bit=!strcmp(w[0],"noblockmap")?ENH_NO_BLOCKMAP:
+                !strcmp(w[0],"mergesides")?ENH_MERGE_SIDES:ENH_NO_BSP;
             if(n!=2||(a=option_index(w[1],nl))<0||(line_options[a]&bit))goto done;
             line_options[a]|=bit;
         }else if(!strcmp(w[0],"label")){
@@ -1917,6 +1955,56 @@ static void write_recovery(lump_t *meta,const uint32_t counts[4]) {
     free(p);
 }
 
+/* Only suppress the physical floor/ceiling polygons. Native leaf ownership,
+ * vertex count and wall SEG references remain valid. Do this after every
+ * geometry pass, so the surface baker still has real polygons to work with.
+ * A donor's independent rendered caps must not inherit its local No Flats. */
+static void suppress_flats(void) {
+    int i,j,ns,nseg,nline,nside,nsec,bytes,pos=0,count=0,any=0;
+    const raw_subsec_t *ss;
+    const raw_seg_t *segs;
+    const raw_linedef_t *lines;
+    const raw_sidedef_t *sides;
+    unsigned char *leaf,*hide;
+    for(i=0;i<ctx->oldsecs;i++)if(EnhancedNoFlats(i)){any=1;break;}
+    if(!any)return;
+    ss=input("SSECTORS",sizeof(*ss),&ns);
+    segs=input("SEGS",sizeof(*segs),&nseg);
+    lines=input("LINEDEFS",sizeof(*lines),&nline);
+    sides=input("SIDEDEFS",sizeof(*sides),&nside);
+    input("SECTORS",sizeof(raw_sector_t),&nsec);
+    leaf=(unsigned char *)input("LEAFS",1,&bytes);
+    hide=checked((size_t)nsec);
+    for(i=0;i<ctx->oldsecs;i++)if(EnhancedNoFlats(i)){
+        hide[i]=1;
+        if(ctx->backing&&ctx->backing[i]>=0)hide[ctx->backing[i]]=1;
+    }
+    for(i=0;i<ns;i++){
+        int n,si,owner;
+        raw_seg_t s;
+        raw_linedef_t l;
+        if(pos>bytes-2||!ss[i].num||ss[i].first+ss[i].num>nseg){
+            free(hide);fail("invalid No Flats subsector");
+        }
+        n=leaf[pos]|leaf[pos+1]<<8;pos+=2;
+        if(n>(bytes-pos)/4){free(hide);fail("invalid No Flats leaf");}
+        s=segs[ss[i].first];
+        if(s.linedef>=nline||s.flip>1){free(hide);fail("invalid No Flats seg");}
+        l=lines[s.linedef];si=s.flip?l.sidedef2:l.sidedef1;
+        if(si>=nside||sides[si].sector>=nsec){free(hide);fail("invalid No Flats owner");}
+        owner=sides[si].sector;
+        if(hide[owner]&&n>0){
+            for(j=1;j<n;j++){
+                leaf[pos+4*j]=leaf[pos];leaf[pos+4*j+1]=leaf[pos+1];
+            }
+            count++;
+        }
+        pos+=4*n;
+    }
+    free(hide);
+    if(pos!=bytes)fail("No Flats leaf count mismatch");
+    PrintMsg("ENHANCED: suppressed flats in %d subsectors\n",count);
+}
 static void compile(lump_t *meta) {
     int i,pos=0,minx=32767,maxx=-32768,miny=32767,maxy=-32768,oldreject,root;
     const unsigned char *reject;
@@ -1946,6 +2034,7 @@ static void compile(lump_t *meta) {
     for(i=0;i<32768;i++)ctx->anchor[i]=-1;
     parse_fs2(meta);
     if(!ctx->ng&&!ctx->wallrefs.n&&!ctx->nvolumes){
+        suppress_flats();
         write_recovery(meta,counts);
         PrintMsg("ENHANCED: saved metadata (no surface geometry)\n");
         return;
@@ -2016,6 +2105,7 @@ static void compile(lump_t *meta) {
      AppendLevelLump(CreateLevelLump("REJECT"),ctx->reject,(bits+7)/8);}
     put("VERTEXES",&ctx->vert);put("LINEDEFS",&ctx->line);put("SIDEDEFS",&ctx->side);put("SECTORS",&ctx->sec);
     put("SEGS",&ctx->seg);put("SSECTORS",&ctx->ss);put("LEAFS",&ctx->leaf);put("NODES",&ctx->node);
+    suppress_flats();
     write_recovery(meta,counts);
     PrintMsg("ENHANCED: baked %d plane groups, %d volume relationships, %d subsectors, %d segs, %d render sectors\n",
              ctx->ng,ctx->nvolumes,ctx->ss.n,ctx->seg.n,ctx->sec.n-ctx->oldsecs);

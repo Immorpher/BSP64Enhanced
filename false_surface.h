@@ -7,4 +7,6 @@ void FalseSurfaceClearRecovery(void);
 int EnhancedBlind(int sector);
 int EnhancedNoBlockmap(int line);
 int EnhancedMergeSides(int line);
+int EnhancedNoBsp(int line);
+int EnhancedNoFlats(int sector);
 #endif

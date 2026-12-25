@@ -34,6 +34,7 @@
 //
 
 #include "system.h"
+#include "false_surface.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -403,6 +404,10 @@ superblock_t *CreateSegs(void)
     linedef_t *line = LookupLinedef(i);
 
     right = NULL;
+
+    // No BSP lines are collision/action geometry only.
+    if (EnhancedNoBsp(line->source_index))
+      continue;
 
     // ignore zero-length lines
     if (line->zero_len)
