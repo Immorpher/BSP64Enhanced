@@ -588,14 +588,41 @@ static float_g SnapNearWhole(float_g value)
   return (fabs(value - whole) <= SNAP_EPSILON) ? whole : value;
 }
 
+// Inspired by ZDBSP vertex reuse; hash encoded coordinates, not the working
+// floating point positions.
+static unsigned VertexOutputSlot(lump_t *lump, const raw_vertex_t *raw,
+    const int *table, unsigned mask)
+{
+  unsigned h = (uint32_t)raw->x * 2654435761u ^
+               (uint32_t)raw->y * 2246822519u;
+  h ^= h >> 16;
+  h *= 0x7feb352du;
+  h ^= h >> 15;
+  h &= mask;
+
+  while (table[h])
+  {
+    const raw_vertex_t *old = (const raw_vertex_t *)lump->data + table[h] - 1;
+    if (old->x == raw->x && old->y == raw->y)
+      break;
+    h = (h + 1) & mask;
+  }
+  return h;
+}
+
 void PutVertices(void)
 {
-  int count, i;
+  int count, i, reused = 0;
   lump_t *lump;
+  unsigned capacity = 16;
+  int *table;
 
   DisplayTicker();
 
   lump = CreateLevelLump("VERTEXES");
+  while (capacity / 2 < (unsigned)num_vertices)
+    capacity *= 2;
+  table = UtilCalloc((size_t)capacity * sizeof(*table));
 
   for (i=0, count=0; i < num_vertices; i++)
   {
@@ -608,6 +635,11 @@ void PutVertices(void)
     raw.x = SINT32(VertexFixed(vert->x));
     raw.y = SINT32(VertexFixed(vert->y));
 
+    // Keep every authored vertex and its index, even if it coincides with
+    // another. Only generated vertices are eligible for output deduplication.
+    unsigned slot = VertexOutputSlot(lump, &raw, table, capacity - 1);
+    if (!table[slot])
+      table[slot] = count + 1;
     AppendLevelLump(lump, &raw, sizeof(raw));
 
     count++;
@@ -635,13 +667,29 @@ void PutVertices(void)
 
       raw.x = SINT32(VertexFixed(SnapNearWhole(vert->x)));
       raw.y = SINT32(VertexFixed(SnapNearWhole(vert->y)));
+      // Share exact encoded coordinates only after the tree is finished.
+      // Wall tips, sector ownership and BSP construction stay independent.
+      unsigned slot = VertexOutputSlot(lump, &raw, table, capacity - 1);
+      if (table[slot])
+      {
+        vert->index = table[slot] - 1;
+        reused++;
+        continue;
+      }
+
       vert->index = real_vert_num + gl_count;
+      table[slot] = vert->index + 1;
       gl_count++;
 
       AppendLevelLump(lump, &raw, sizeof(raw));
     }
     count = real_vert_num + gl_count;
   }
+
+  UtilFree(table);
+  if (reused)
+    PrintVerbose("Reused %d identical generated vertices (saved %d bytes)\n",
+        reused, reused * (int)sizeof(raw_vertex_t));
 
   // Vertex numbers are int16 in the Doom 64 engine (the original reads
   // them as signed shorts), so only indices 0..32767 are valid there.

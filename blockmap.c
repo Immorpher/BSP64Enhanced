@@ -684,6 +684,27 @@ static void PrepareHangSafety(void)
 }
 
 //dma: 2-11-25: allow for ignoring certain lines from blockmap addition
+// Inspired by ZDBSP's grid traversal. Conservative row span for diagonal
+// lines: the old integer clipper remains
+// the final authority. Each successful half-plane clip interpolates between
+// its endpoints and rounds one coordinate towards zero; there are at most
+// four clips (once both endpoints satisfy a bound it cannot be violated).
+// Expand by five units on both axes, covering accumulated rounding error
+// and floating-point roundoff, including near-horizontal lines. Intersect
+// with the original bounding block range, so neither order nor membership
+// of any accepted block changes.
+static INLINE_G void DiagonalRowSpan(int ox, int miny, int x1, int y1,
+    double slope, int bx1, int bx2, int *first, int *last)
+{
+  double a = x1 + (miny - 5.0 - y1) * slope;
+  double b = x1 + (miny + 127.0 + 5.0 - y1) * slope;
+  int lo = (int)floor((MIN(a, b) - 5.0 - ox) / 128.0);
+  int hi = (int)floor((MAX(a, b) + 5.0 - ox) / 128.0);
+
+  *first = MAX(bx1, lo);
+  *last = MIN(bx2, hi);
+}
+
 static void BlockAddLine(linedef_t *L)
 {
   if (BlockLineIsOmitted(L))
@@ -738,21 +759,21 @@ static void BlockAddLine(linedef_t *L)
     return;
   }
 
-  // handle the rest (diagonals)
-
-  for (by=by1; by <= by2; by++)
-  for (bx=bx1; bx <= bx2; bx++)
+  // Handle diagonals by walking narrow row spans, not the full rectangle.
   {
-    int blk_num = by * block_w + bx;
-  
-    int minx = block_x + bx * 128;
-    int miny = block_y + by * 128;
-    int maxx = minx + 127;
-    int maxy = miny + 127;
-
-    if (CheckLinedefInsideBox(minx, miny, maxx, maxy, x1, y1, x2, y2))
+    double slope = (double)(x2 - x1) / (y2 - y1);
+    for (by=by1; by <= by2; by++)
     {
-      BlockAdd(blk_num, line_index);
+      int first, last;
+      int miny = block_y + by * 128;
+      DiagonalRowSpan(block_x, miny, x1, y1, slope, bx1, bx2, &first, &last);
+      for (bx=first; bx <= last; bx++)
+      {
+        int minx = block_x + bx * 128;
+        if (CheckLinedefInsideBox(minx, miny, minx + 127, miny + 127,
+              x1, y1, x2, y2))
+          BlockAdd(by * block_w + bx, line_index);
+      }
     }
   }
 }
@@ -805,6 +826,123 @@ static int BlockCompare(const void *p1, const void *p2)
   return memcmp(A+BK_FIRST, B+BK_FIRST, A[BK_NUM] * sizeof(uint16_g));
 }
 
+// Reverse lexicographic order, longest first within a suffix family.
+static int BlockReverseCompare(const void *p1, const void *p2)
+{
+  int ai = *(const uint16_g *)p1, bi = *(const uint16_g *)p2;
+  const uint16_g *a = block_lines[ai], *b = block_lines[bi];
+  int i, an = a ? a[BK_NUM] : 0, bn = b ? b[BK_NUM] : 0;
+
+  for (i=1; i<=an && i<=bn; i++)
+  {
+    int av = a[BK_FIRST + an - i], bv = b[BK_FIRST + bn - i];
+    if (av != bv)
+      return bv - av;
+  }
+  if (an != bn)
+    return bn - an;
+  return ai - bi;
+}
+
+// Inspired by ZokumBSP and VigilantBSP subset compression, but ONLY exact ordered suffixes
+// are shared. Doom 64 has no dummy list header, so an offset into the tail
+// reads exactly the same linedefs in exactly the same order until -1.
+// Do not change the origin search objective in this pass: keep the legacy
+// chosen grid, then pack its lists more tightly. If extra sharing would put
+// a pointer outside the original engine's signed range, use legacy packing.
+static int TrySuffixBlockmap(void)
+{
+  int i, prev = -1, suffixes = 0;
+  int orig_size = 4 + block_count;
+  int cur_offset = 4 + block_count + 1;
+  int *owner = UtilCalloc(block_count * sizeof(*owner));
+  int *offsets = UtilCalloc(block_count * sizeof(*offsets));
+  uint16_g *order = UtilCalloc(block_count * sizeof(*order));
+
+  for (i=0; i<block_count; i++)
+    order[i] = i;
+  qsort(order, block_count, sizeof(*order), BlockReverseCompare);
+
+  for (i=0; i<block_count; i++)
+  {
+    int blk = order[i];
+    const uint16_g *list = block_lines[blk];
+    int n = list ? list[BK_NUM] : 0;
+    int pn = prev < 0 ? 0 : block_lines[prev][BK_NUM];
+    owner[blk] = blk;
+
+    if (n == 0)
+    {
+      owner[blk] = -1;
+      orig_size += 2;
+      continue;
+    }
+    orig_size += n + 1;
+
+    // In this order, if a longer list with this suffix exists, the
+    // immediately preceding list is one of its matches.
+    if (prev >= 0 && pn >= n &&
+        memcmp(block_lines[prev] + BK_FIRST + pn - n,
+            list + BK_FIRST, n * sizeof(uint16_g)) == 0)
+    {
+      owner[blk] = owner[prev];
+      if (block_lines[owner[blk]][BK_NUM] > n)
+        suffixes++;
+    }
+    prev = blk;
+  }
+
+  if (!suffixes)
+    goto fallback;
+
+  // Keep the usual short-to-long ordering for surviving lists.
+  qsort(order, block_count, sizeof(*order), BlockCompare);
+  for (i=0; i<block_count; i++)
+  {
+    int blk = order[i];
+    if (owner[blk] != blk)
+      continue;
+    offsets[blk] = cur_offset;
+    cur_offset += block_lines[blk][BK_NUM] + 1;
+  }
+
+  if (cur_offset > 65535)
+    goto fallback;
+
+  for (i=0; i<block_count; i++)
+  {
+    int root = owner[i];
+    if (root < 0)
+      offsets[i] = 4 + block_count;
+    else if (root != i)
+      offsets[i] = offsets[root] +
+        block_lines[root][BK_NUM] - block_lines[i][BK_NUM];
+    if (offsets[i] > 32767)
+      goto fallback;
+  }
+
+  block_ptrs = UtilCalloc(block_count * sizeof(*block_ptrs));
+  block_dups = order;
+  for (i=0; i<block_count; i++)
+  {
+    int blk = order[i];
+    block_ptrs[i] = offsets[i];
+    if (owner[blk] != blk)
+      order[i] = DUMMY_DUP;
+  }
+  block_compression = MAX(0, (orig_size - cur_offset) * 100 / orig_size);
+  PrintVerbose("Blockmap: shared %d exact suffix blocklists\n", suffixes);
+  UtilFree(offsets);
+  UtilFree(owner);
+  return TRUE;
+
+fallback:
+  UtilFree(order);
+  UtilFree(offsets);
+  UtilFree(owner);
+  return FALSE;
+}
+
 static void CompressBlockmap(void)
 {
   int i;
@@ -814,6 +952,9 @@ static void CompressBlockmap(void)
 # endif
 
   int orig_size, new_size;
+
+  if (TrySuffixBlockmap())
+    return;
 
   block_ptrs = UtilCalloc(block_count * sizeof(uint16_g));
   block_dups = UtilCalloc(block_count * sizeof(uint16_g));
@@ -1092,8 +1233,8 @@ void InitBlockmap(void)
 // tried (16384 of them) and the one giving the smallest lump is used.  Each
 // trial builds the block lists in private memory and only counts the bytes
 // the compressed lump would take (header, offsets, one null list and every
-// distinct list once), exactly as CompressBlockmap works them out, so the
-// result is the real size.  Trials are independent and are shared out over
+// distinct list once). Keep this legacy score to preserve the chosen origin;
+// exact suffix sharing is applied only after the search. Trials are shared out over
 // threads.  The chosen origin does not depend on the number of threads.
 
 #define SEARCH_RANGE  128
@@ -1113,6 +1254,8 @@ static int s_limit;
 static long *s_result;       // size for each trial, or -1 if not allowed
 static int s_total;
 static int s_next;           // next trial to hand out (atomic)
+static int *s_trial_ids;
+static int s_work_count;
 
 typedef struct
 {
@@ -1198,15 +1341,21 @@ static long SearchTrial(sctx_t *c, int ox, int oy)
       continue;
     }
 
-    for (by=by1; by <= by2; by++)
-    for (bx=bx1; bx <= bx2; bx++)
     {
-      int minx = ox + bx * 128;
-      int miny = oy + by * 128;
-
-      if (CheckLinedefInsideBox(minx, miny, minx + 127, miny + 127,
-            L->x1, L->y1, L->x2, L->y2))
-        SearchEmit(c, &n, by * w + bx, L->index);
+      double slope = (double)(L->x2 - L->x1) / (L->y2 - L->y1);
+      for (by=by1; by <= by2; by++)
+      {
+        int first, last;
+        int miny = oy + by * 128;
+        DiagonalRowSpan(ox, miny, L->x1, L->y1, slope, bx1, bx2, &first, &last);
+        for (bx=first; bx <= last; bx++)
+        {
+          int minx = ox + bx * 128;
+          if (CheckLinedefInsideBox(minx, miny, minx + 127, miny + 127,
+                L->x1, L->y1, L->x2, L->y2))
+            SearchEmit(c, &n, by * w + bx, L->index);
+        }
+      }
     }
   }
 
@@ -1288,20 +1437,16 @@ static void *SearchWorker(void *arg)
 
   for (;;)
   {
-    int t = __atomic_fetch_add(&s_next, 1, __ATOMIC_RELAXED);
-    int ox, oy;
+    int work = __atomic_fetch_add(&s_next, 1, __ATOMIC_RELAXED);
+    int t, ox, oy;
 
-    if (t >= s_total)
+    if (work >= s_work_count)
       break;
 
+    t = s_trial_ids[work];
     ox = s_minx - (t % SEARCH_RANGE);
     oy = s_miny - (t / SEARCH_RANGE);
-
-    // the header stores the origin as a signed 16 bit number
-    if (ox < -32768 || oy < -32768)
-      s_result[t] = -1;
-    else
-      s_result[t] = SearchTrial(&c, ox, oy);
+    s_result[t] = SearchTrial(&c, ox, oy);
   }
 
   // A thread that starts after the others have already taken every trial
@@ -1315,10 +1460,69 @@ static void *SearchWorker(void *arg)
   return NULL;
 }
 
+// After studying VigilantBSP's origin search, use an exact equivalence:
+// with only axis-aligned included lines, two origins give identical
+// block-list contents whenever every endpoint's cell index and the grid
+// dimensions are identical. Skip repeated trials, not possible origins:
+// their scores are copied back before the original tie-breaking scan.
+static void MarkOriginChange(int *change, int coord, int min)
+{
+  int offset = SEARCH_RANGE - ((coord - min) % SEARCH_RANGE);
+  if (offset < SEARCH_RANGE)
+    change[offset] = TRUE;
+}
+
+static void PrepareOriginTrials(int *representative)
+{
+  int xchange[SEARCH_RANGE] = {0}, ychange[SEARCH_RANGE] = {0};
+  int xrep[SEARCH_RANGE], yrep[SEARCH_RANGE];
+  int i, t, axis_aligned = TRUE;
+
+  MarkOriginChange(xchange, s_maxx, s_minx);
+  MarkOriginChange(ychange, s_maxy, s_miny);
+
+  for (i=0; i<s_num; i++)
+  {
+    const sline_t *l = s_lines + i;
+    if (l->x1 != l->x2 && l->y1 != l->y2)
+    {
+      axis_aligned = FALSE;
+      break;
+    }
+    MarkOriginChange(xchange, l->x1, s_minx);
+    MarkOriginChange(xchange, l->x2, s_minx);
+    MarkOriginChange(ychange, l->y1, s_miny);
+    MarkOriginChange(ychange, l->y2, s_miny);
+  }
+
+  for (i=0; i<SEARCH_RANGE; i++)
+  {
+    xrep[i] = i == 0 || !axis_aligned || xchange[i] ? i : xrep[i-1];
+    yrep[i] = i == 0 || !axis_aligned || ychange[i] ? i : yrep[i-1];
+  }
+
+  s_work_count = 0;
+  for (t=0; t<s_total; t++)
+  {
+    int x = t % SEARCH_RANGE, y = t / SEARCH_RANGE;
+    // Do not inherit a valid score for an unrepresentable signed origin.
+    if (s_minx - x < -32768 || s_miny - y < -32768)
+    {
+      representative[t] = -1;
+      s_result[t] = -1;
+      continue;
+    }
+    representative[t] = yrep[y] * SEARCH_RANGE + xrep[x];
+    if (representative[t] == t)
+      s_trial_ids[s_work_count++] = t;
+  }
+}
+
 static void SearchBlockmapOrigin(void)
 {
   int i, t, best, def;
   int num_threads, started = 0;
+  int *representative;
   pthread_t threads[64];
 
   s_num = 0;
@@ -1345,12 +1549,16 @@ static void SearchBlockmapOrigin(void)
 
   s_total = SEARCH_RANGE * SEARCH_RANGE;
   s_result = UtilCalloc(s_total * sizeof(long));
+  representative = UtilCalloc(s_total * sizeof(*representative));
+  s_trial_ids = UtilCalloc(s_total * sizeof(*s_trial_ids));
   s_next = 0;
+  PrepareOriginTrials(representative);
 
   DisplayTicker();
 
   num_threads = DefaultThreads();
   if (num_threads > 64) num_threads = 64;
+  if (num_threads > s_work_count) num_threads = s_work_count;
 
   for (t=1; t < num_threads; t++)
   {
@@ -1363,6 +1571,17 @@ static void SearchBlockmapOrigin(void)
 
   for (t=0; t < started; t++)
     pthread_join(threads[t], NULL);
+
+  for (t=0; t<s_total; t++)
+    if (representative[t] >= 0 && representative[t] != t)
+      s_result[t] = s_result[representative[t]];
+
+  PrintVerbose("Blockmap: evaluated %d distinct origin candidates (of %d)\n",
+      s_work_count, s_total);
+
+  UtilFree(representative);
+  UtilFree(s_trial_ids);
+  s_trial_ids = NULL;
 
   // pick the smallest; on a tie keep the usual origin, else the first found
   def = (block_map_bbox.miny & 7) * SEARCH_RANGE + (block_map_bbox.minx & 7);

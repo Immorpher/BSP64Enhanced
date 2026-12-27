@@ -356,55 +356,82 @@ static INLINE_G void ComputeIntersection(seg_t *cur, seg_t *part,
 //
 // AddIntersection
 //
-static void AddIntersection(intersection_t ** cut_list,
+typedef struct
+{
+  intersection_t *head, *tail;
+} cut_builder_t;
+
+static void AddIntersection(cut_builder_t *cuts,
     vertex_t *vert, seg_t *part, boolean_g self_ref)
 {
   intersection_t *cut;
-  intersection_t *after;
 
-  /* check if vertex already present */
-  for (cut=(*cut_list); cut; cut=cut->next)
-  {
-    if (vert == cut->vertex)
-      return;
-  }
+  // The old scan compared vertex pointers, not coordinates. Preserve
+  // that identity and the first encounter's sector / self-ref information.
+  if (vert->cut_seen)
+    return;
+  vert->cut_seen = TRUE;
 
-  /* create new intersection */
   cut = NewIntersection();
-
   cut->vertex = vert;
   cut->along_dist = UtilParallelDist(part, vert->x, vert->y);
   cut->self_ref = self_ref;
- 
   cut->before = VertexCheckOpen(vert, -part->pdx, -part->pdy);
-  cut->after  = VertexCheckOpen(vert,  part->pdx,  part->pdy);
- 
-  /* enqueue the new intersection into the list */
+  cut->after = VertexCheckOpen(vert, part->pdx, part->pdy);
 
-  for (after=(*cut_list); after && after->next; after=after->next)
-  { }
-
-  while (after && cut->along_dist < after->along_dist) 
-    after = after->prev;
-  
-  /* link it in */
-  cut->next = after ? after->next : (*cut_list);
-  cut->prev = after;
-
-  if (after)
-  {
-    if (after->next)
-      after->next->prev = cut;
-    
-    after->next = cut;
-  }
+  cut->next = NULL;
+  cut->prev = cuts->tail;
+  if (cuts->tail)
+    cuts->tail->next = cut;
   else
+    cuts->head = cut;
+  cuts->tail = cut;
+}
+
+// Inspired by ZDBSP's ordered intersection events. Stable merge sort:
+// equality keeps the original encounter order, just
+// like the old insertion sort. AddMinisegs still performs all its original
+// near/coincident intersection merging and sector checks.
+static intersection_t *SortCuts(intersection_t *head)
+{
+  intersection_t *slow, *fast, *a, *b, *tail = NULL, *result = NULL;
+  if (!head || !head->next)
+    return head;
+
+  slow = head;
+  fast = head->next;
+  while (fast && fast->next)
   {
-    if (*cut_list)
-      (*cut_list)->prev = cut;
-    
-    (*cut_list) = cut;
+    slow = slow->next;
+    fast = fast->next->next;
   }
+  b = slow->next;
+  slow->next = NULL;
+  a = SortCuts(head);
+  b = SortCuts(b);
+
+  while (a || b)
+  {
+    intersection_t *next;
+    if (!b || (a && !(b->along_dist < a->along_dist)))
+    {
+      next = a;
+      a = a->next;
+    }
+    else
+    {
+      next = b;
+      b = b->next;
+    }
+    next->prev = tail;
+    if (tail)
+      tail->next = next;
+    else
+      result = next;
+    tail = next;
+  }
+  tail->next = NULL;
+  return result;
 }
 
 
@@ -1143,9 +1170,9 @@ seg_t *PickNode(superblock_t *seg_list, int depth, const bbox_t *bbox)
 //       same logic when determining which segs should go left, right
 //       or be split.
 //
-void DivideOneSeg(seg_t *cur, seg_t *part, 
+static void DivideOneSeg(seg_t *cur, seg_t *part,
     superblock_t *left_list, superblock_t *right_list,
-    intersection_t ** cut_list)
+    cut_builder_t *cut_list)
 {
   seg_t *new_seg;
 
@@ -1229,9 +1256,9 @@ void DivideOneSeg(seg_t *cur, seg_t *part,
 //
 // SeparateSegs
 //
-void SeparateSegs(superblock_t *seg_list, seg_t *part,
+static void SeparateSegsWorker(superblock_t *seg_list, seg_t *part,
     superblock_t *lefts, superblock_t *rights,
-    intersection_t ** cut_list)
+    cut_builder_t *cut_list)
 {
   int num;
 
@@ -1252,7 +1279,7 @@ void SeparateSegs(superblock_t *seg_list, seg_t *part,
 
     if (A)
     {
-      SeparateSegs(A, part, lefts, rights, cut_list);
+      SeparateSegsWorker(A, part, lefts, rights, cut_list);
 
       if (A->real_num + A->mini_num > 0)
         InternalError("SeparateSegs: child %d not empty !", num);
@@ -1263,6 +1290,23 @@ void SeparateSegs(superblock_t *seg_list, seg_t *part,
   }
 
   seg_list->real_num = seg_list->mini_num = 0;
+}
+
+
+void SeparateSegs(superblock_t *seg_list, seg_t *part,
+    superblock_t *lefts, superblock_t *rights,
+    intersection_t **cut_list)
+{
+  cut_builder_t cuts = { NULL, NULL };
+  intersection_t *cut;
+  SeparateSegsWorker(seg_list, part, lefts, rights, &cuts);
+
+  for (cut = cuts.head; cut; cut = cut->next)
+    cut->vertex->cut_seen = FALSE;
+
+  *cut_list = SortCuts(cuts.head);
+  if (*cut_list)
+    (*cut_list)->prev = NULL;
 }
 
 

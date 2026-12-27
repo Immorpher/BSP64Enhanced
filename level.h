@@ -73,6 +73,9 @@ typedef struct vertex_s
   // seg or leaf of the finished tree.  Unreferenced split vertices are
   // not written to the VERTEXES lump.
   int used;
+
+  // Temporary membership flag while collecting a single partition's cuts.
+  int cut_seen;
 }
 vertex_t;
 

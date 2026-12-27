@@ -89,16 +89,6 @@ void FindLimits(superblock_t *seg_list, bbox_t *bbox);
 // compute the seg private info (psx/y, pex/y, pdx/y, etc).
 void RecomputeSeg(seg_t *seg);
 
-// take the given seg 'cur', compare it with the partition line, and
-// determine it's fate: moving it into either the left or right lists
-// (perhaps both, when splitting it in two).  Handles partners as
-// well.  Updates the intersection list if the seg lies on or crosses
-// the partition line.
-//
-void DivideOneSeg(seg_t *cur, seg_t *part, 
-    superblock_t *left_list, superblock_t *right_list,
-    intersection_t ** cut_list);
-
 // remove all the segs from the list, partitioning them into the left
 // or right lists based on the given partition line.  Adds any
 // intersections onto the intersection list as it goes.
