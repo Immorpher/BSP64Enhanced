@@ -91,7 +91,7 @@ typedef REJECT_NUM num_t;
 #define BLOCK_SIZE   128
 
 
-// atomic helpers (the table and the line cache are shared between threads)
+// Atomic helpers for the sector visibility table shared between threads.
 
 #if !defined(__GNUC__)
 #error "reject.c needs GCC style atomic builtins"
@@ -99,7 +99,6 @@ typedef REJECT_NUM num_t;
 
 #define LOAD8(p)        __atomic_load_n((p), __ATOMIC_RELAXED)
 #define STORE8(p,v)     __atomic_store_n((p), (v), __ATOMIC_RELAXED)
-#define OR8(p,v)        __atomic_fetch_or((p), (v), __ATOMIC_RELAXED)
 
 
 // ----- structures ------------------------------------------------------
@@ -112,6 +111,7 @@ typedef struct
 {
   int id;                 // index into solids[]
   const pt_t *start, *end;
+  double loX, hiX, loY, hiY;   // exact bounds of the original endpoints
 }
 solid_t;
 
@@ -166,7 +166,6 @@ static trans_t *transes;
 static int rej_sectors;
 
 static unsigned char *rej_table;       // rej_sectors * rej_sectors bytes
-static unsigned char *line_vis;        // 2 bits per line pair
 
 // block grid holding the solid lines
 static num_t grid_x0, grid_y0;
@@ -362,7 +361,7 @@ static void MarkBlockMap(ctx_t *c, world_t *w)
 
 static int FindInterveningLines(ctx_t *c, lineset_t *set)
 {
-  int row, col, lineCount = 0;
+  int row, lineCount = 0;
 
   // a line is "new" when its stamp is not the current one (no clearing)
   if (++c->stamp == 0)
@@ -373,12 +372,18 @@ static int FindInterveningLines(ctx_t *c, lineset_t *set)
 
   for (row = c->loRow; row <= c->hiRow; row++)
   {
-    for (col = c->bound_lo[row]; col <= c->bound_hi[row]; col++)
-    {
-      int cell = row * grid_cols + col;
-      int k;
+    int lo = c->bound_lo[row], hi = c->bound_hi[row];
 
-      for (k = cell_start[cell]; k < cell_start[cell + 1]; k++)
+    // The cells of a row span are adjacent in the packed grid.
+    // Walk their combined list in exactly the same order, without
+    // visiting every empty cell or reloading its end offset.
+    if (lo <= hi)
+    {
+      int base = row * grid_cols;
+      int k = cell_start[base + lo];
+      int end = cell_start[base + hi + 1];
+
+      for (; k < end; k++)
       {
         int id = cell_items[k];
 
@@ -590,31 +595,56 @@ static void RememberBlocker(ctx_t *c, int id)
   c->blk_ring[0] = id;
 }
 
+// Both the cache and the full line scan use the same projection.
+typedef struct
+{
+  num_t loY, hiY, loX, hiX;
+  num_t minX, maxX, minY;
+  double dloY, dhiY, dloX, dhiX;
+  int checkBlock, exactBox;
+}
+sight_bounds_t;
+
+static INLINE_G int OutsideSight(const solid_t *line, const sight_bounds_t *b)
+{
+  // Original solid endpoints came from doubles. Use their precomputed
+  // extents only when the query bounds are exactly representable too.
+  // Divided sight lines can have non-representable fractional endpoints;
+  // in that case (or for a degenerate box) retain the original comparisons.
+  if (b->exactBox)
+    return line->hiY <= b->dloY || line->loY >= b->dhiY ||
+           line->loX >= b->dhiX || line->hiX <= b->dloX;
+
+  if (line->start->y <= b->loY)
+  {
+    if (line->end->y <= b->loY) return 1;
+  }
+  else if (line->start->y >= b->hiY)
+  {
+    if (line->end->y >= b->hiY) return 1;
+  }
+
+  if (line->start->x >= b->hiX)
+  {
+    if (line->end->x >= b->hiX) return 1;
+  }
+  else if (line->start->x <= b->loX)
+  {
+    if (line->end->x <= b->loX) return 1;
+  }
+
+  return 0;
+}
+
 // does 'line' block the view between src and tgt completely?  (same
 // conditions as in TrimLines)
 static int BlocksCompletely(const ctx_t *c, const solid_t *line,
-    num_t loY, num_t hiY, num_t loX, num_t hiX,
-    num_t minX, num_t maxX, num_t minY)
+    const sight_bounds_t *b)
 {
+  num_t minX = b->minX, maxX = b->maxX, minY = b->minY;
   pt_t start, end;
 
-  if (line->start->y <= loY)
-  {
-    if (line->end->y <= loY) return 0;
-  }
-  else if (line->start->y >= hiY)
-  {
-    if (line->end->y >= hiY) return 0;
-  }
-
-  if (line->start->x >= hiX)
-  {
-    if (line->end->x >= hiX) return 0;
-  }
-  else if (line->start->x <= loX)
-  {
-    if (line->end->x <= loX) return 0;
-  }
+  if (OutsideSight(line, b)) return 0;
 
   start.y = c->DX * (line->start->y - c->Y) - c->DY * (line->start->x - c->X);
 
@@ -639,41 +669,46 @@ static int BlocksCompletely(const ctx_t *c, const solid_t *line,
   return 0;
 }
 
-// true if one of the remembered lines blocks the view between src and tgt
-static int CachedBlocker(ctx_t *c, const trans_t *src, const trans_t *tgt)
+static void PrepareSight(ctx_t *c, const trans_t *src, const trans_t *tgt,
+    sight_bounds_t *b)
 {
-  num_t loY, hiY, loX, hiX;
   pt_t p1, p2, p3;
-  num_t minX, maxX, minY;
-  int i;
-
-  if (c->blk_count == 0)
-    return 0;
 
   c->X  = src->start->x;
   c->Y  = src->start->y;
   c->DX = tgt->end->x - src->start->x;
   c->DY = tgt->end->y - src->start->y;
 
-  if (c->DX == 0 && c->DY == 0)
-    return 0;
+  GetBounds(src->start, src->end, tgt->start, tgt->end,
+      &b->loY, &b->hiY, &b->loX, &b->hiX);
 
-  GetBounds(src->start, src->end, tgt->start, tgt->end, &loY, &hiY, &loX, &hiX);
+  b->dloY = (double)b->loY; b->dhiY = (double)b->hiY;
+  b->dloX = (double)b->loX; b->dhiX = (double)b->hiX;
+  b->exactBox = b->loY < b->hiY && b->loX < b->hiX &&
+      (num_t)b->dloY == b->loY && (num_t)b->dhiY == b->hiY &&
+      (num_t)b->dloX == b->loX && (num_t)b->dhiX == b->hiX;
 
   RotatePoint(c, &p1, src->end->x, src->end->y);
   RotatePoint(c, &p2, tgt->start->x, tgt->start->y);
   RotatePoint(c, &p3, tgt->end->x, tgt->end->y);
 
-  minX = (p1.x < 0) ? 0 : p1.x;
-  maxX = (p2.x < p3.x) ? p2.x : p3.x;
-  minY = (p1.y < p2.y) ? p1.y : p2.y;
+  b->minX = (p1.x < 0) ? 0 : p1.x;
+  b->maxX = (p2.x < p3.x) ? p2.x : p3.x;
+  b->minY = (p1.y < p2.y) ? p1.y : p2.y;
+  b->checkBlock = (b->minX <= b->maxX) && (c->DX != 0 || c->DY != 0);
+}
 
-  if (minX > maxX)
+// true if one of the remembered lines blocks the view between src and tgt
+static int CachedBlocker(ctx_t *c, const sight_bounds_t *b)
+{
+  int i;
+
+  if (! b->checkBlock)
     return 0;
 
   for (i = 0; i < c->blk_count; i++)
   {
-    if (BlocksCompletely(c, &solids[c->blk_ring[i]], loY, hiY, loX, hiX, minX, maxX, minY))
+    if (BlocksCompletely(c, &solids[c->blk_ring[i]], b))
     {
       if (i > 0)
       {
@@ -689,31 +724,12 @@ static int CachedBlocker(ctx_t *c, const trans_t *src, const trans_t *tgt)
 }
 
 // returns -1 when a single line blocks the view completely
-static int TrimLines(ctx_t *c, const trans_t *src, const trans_t *tgt, lineset_t *set)
+static int TrimLines(ctx_t *c, const trans_t *src, const trans_t *tgt, const sight_bounds_t *b, lineset_t *set)
 {
-  num_t loY, hiY, loX, hiX;
-  pt_t p1, p2, p3;
-  num_t minX, maxX, minY;
+  num_t minX = b->minX, maxX = b->maxX, minY = b->minY;
   int linesLeft = 0;
-  int checkBlock;
+  int checkBlock = b->checkBlock;
   int i;
-
-  GetBounds(src->start, src->end, tgt->start, tgt->end, &loY, &hiY, &loX, &hiX);
-
-  c->X  = src->start->x;
-  c->Y  = src->start->y;
-  c->DX = tgt->end->x - src->start->x;
-  c->DY = tgt->end->y - src->start->y;
-
-  RotatePoint(c, &p1, src->end->x, src->end->y);
-  RotatePoint(c, &p2, tgt->start->x, tgt->start->y);
-  RotatePoint(c, &p3, tgt->end->x, tgt->end->y);
-
-  minX = (p1.x < 0) ? 0 : p1.x;
-  maxX = (p2.x < p3.x) ? p2.x : p3.x;
-  minY = (p1.y < p2.y) ? p1.y : p2.y;
-
-  checkBlock = (minX <= maxX) && (c->DX != 0 || c->DY != 0);
 
   for (i = set->loIndex; i <= set->hiIndex; i++)
   {
@@ -722,23 +738,7 @@ static int TrimLines(ctx_t *c, const trans_t *src, const trans_t *tgt, lineset_t
     IGN(c, line) = 1;
 
     // eliminate lines completely outside the axis aligned bounding box
-    if (line->start->y <= loY)
-    {
-      if (line->end->y <= loY) continue;
-    }
-    else if (line->start->y >= hiY)
-    {
-      if (line->end->y >= hiY) continue;
-    }
-
-    if (line->start->x >= hiX)
-    {
-      if (line->end->x >= hiX) continue;
-    }
-    else if (line->start->x <= loX)
-    {
-      if (line->end->x <= loX) continue;
-    }
+    if (OutsideSight(line, b)) continue;
 
     // stop if a single line obstructs the view completely
     if (checkBlock)
@@ -1180,15 +1180,19 @@ static void InitializeWorld(ctx_t *c, world_t *w, trans_t *src, trans_t *tgt)
 static int CheckLOS(ctx_t *c, trans_t *src, trans_t *tgt)
 {
   world_t w;
+  sight_bounds_t bounds;
+  int prepared = 0;
+
+  // A cached blocker needs only the projection, not the polygon state.
+  if (c->blk_count && src->end != tgt->start && src->start != tgt->end)
+  {
+    PrepareSight(c, src, tgt, &bounds);
+    prepared = 1;
+    if (CachedBlocker(c, &bounds))
+      return 0;
+  }
 
   InitializeWorld(c, &w, src, tgt);
-
-  // a line that blocked a recent pair may block this one too (only when the
-  // two lines do not touch: those take the shortcut below instead)
-  if (src->end != tgt->start && src->start != tgt->end &&
-      CachedBlocker(c, src, tgt))
-    return 0;
-
   MarkBlockMap(c, &w);
 
   if (FindInterveningLines(c, &w.solidSet))
@@ -1216,7 +1220,10 @@ static int CheckLOS(ctx_t *c, trans_t *src, trans_t *tgt)
       if (! blocked) return 1;
     }
 
-    switch (TrimLines(c, w.src, w.tgt, &w.solidSet))
+    if (! prepared)
+      PrepareSight(c, src, tgt, &bounds);
+
+    switch (TrimLines(c, src, tgt, &bounds, &w.solidSet))
     {
       case -1:  // a single line completely blocks the view
         return 0;
@@ -1279,32 +1286,13 @@ static int DivideRegion(ctx_t *c, trans_t *src, trans_t *tgt)
 }
 
 
-// ----- line pair cache --------------------------------------------------
-
-static size_t LinePairOffset(int a, int b)
-{
-  size_t row = (a < b) ? a : b;
-  size_t col = (a < b) ? b : a;
-
-  return row * (2 * (size_t) num_trans - 1 - row) / 2 + (col - row - 1);
-}
-
-static int GetLineVisibility(int a, int b)
-{
-  size_t off = LinePairOffset(a, b);
-  unsigned char data = LOAD8(&line_vis[off / 4]);
-
-  return 0x03 & (data >> (2 * (off % 4)));
-}
-
-static void SetLineVisibility(int a, int b, int vis)
-{
-  size_t off = LinePairOffset(a, b);
-
-  // entries only ever change from VIS_UNKNOWN, so OR is enough
-  OR8(&line_vis[off / 4], (unsigned char) (vis << (2 * (off % 4))));
-}
-
+// ----- line pair tests ----------------------------------------------------
+//
+// work_lines is a deduplicated permutation of the see-through lines.
+// Worker reserves each source position once and only tests later positions.
+// No unordered pair is revisited, so the former quadratic per-pair cache
+// only consumed memory and atomic operations. Keep the sector cache, which
+// does avoid repeated LOS tests.
 static int DontBother(const trans_t *s, const trans_t *t)
 {
   return (LOAD8(&TABLE(s->left_sec,  t->left_sec))  != VIS_UNKNOWN) &&
@@ -1320,7 +1308,7 @@ static int TestLinePair(ctx_t *c, int ia, int ib)
   trans_t src, tgt;
   int vis, bisect = 0, adj;
 
-  if (GetLineVisibility(ia, ib) != VIS_UNKNOWN || DontBother(srcLine, tgtLine))
+  if (DontBother(srcLine, tgtLine))
     return 0;
 
   src = *srcLine;
@@ -1334,8 +1322,6 @@ static int TestLinePair(ctx_t *c, int ia, int ib)
     vis = 0;
   else
     vis = bisect ? DivideRegion(c, &src, &tgt) : CheckLOS(c, &src, &tgt);
-
-  SetLineVisibility(ia, ib, vis ? VIS_VISIBLE : VIS_HIDDEN);
 
   return vis;
 }
@@ -1390,7 +1376,11 @@ static void ThreadFree(ctx_t *c)
 
 #define MAX_THREADS  64
 
-static int *work_lines;           // line_map: the order to test the lines in
+typedef struct { int first, end; } work_range_t;
+
+static int *work_lines;           // source order
+static int *work_targets;         // stable, component-grouped target order
+static work_range_t *work_ranges; // NULL when all lines are in one component
 static int work_count;
 static int work_next;             // next index to hand out (atomic)
 static int work_tick_step;
@@ -1419,8 +1409,8 @@ int DefaultThreads(void)
   return n;
 }
 
-// Each worker takes the next source line, tests it against every line
-// after it, and repeats until all lines are done.
+// Each worker takes the next source line and tests later lines from its
+// connected component, in descending target order.
 static void *Worker(void *arg)
 {
   int id = (int) (size_t) arg;
@@ -1432,15 +1422,17 @@ static void *Worker(void *arg)
   for (;;)
   {
     int ii = __atomic_fetch_add(&work_next, 1, __ATOMIC_RELAXED);
-    int a, jj;
+    int a, jj, first, end;
 
     if (ii >= work_count) break;
 
     a = work_lines[ii];
+    first = work_ranges ? work_ranges[ii].first : ii;
+    end = work_ranges ? work_ranges[ii].end : work_count;
 
-    for (jj = work_count - 1; jj > ii; jj--)
+    for (jj = end - 1; jj > first; jj--)
     {
-      int b = work_lines[jj];
+      int b = work_targets[jj];
 
       if (TestLinePair(&ctx, a, b))
         MarkPairVisible(&transes[a], &transes[b]);
@@ -1475,7 +1467,7 @@ static int ComparePts(const void *a, const void *b)
   return A->slot - B->slot;
 }
 
-typedef struct { int sec; int count; } sec_info_t;
+typedef struct { int sec; int count; unsigned long long metric; } sec_info_t;
 
 static int CompareSectors(const void *a, const void *b)
 {
@@ -1483,6 +1475,97 @@ static int CompareSectors(const void *a, const void *b)
 
   if (A->count != B->count) return B->count - A->count;
   return A->sec - B->sec;
+}
+
+// Count the pairs of sectors that would be separated if a particular
+// sector were removed from the graph (articulation metric).  This only
+// changes the order of tests: it never declares any sector pair hidden.
+// Use the same see-through lines as the existing algorithm, regardless of
+// heights, tags or actions.  Iterative DFS also handles very deep maps.
+typedef struct
+{
+  int index, low, size, edge, next;
+  unsigned long long separated, pairs;
+}
+graph_node_t;
+
+static void GraphMetrics(sec_info_t *order, int **sec_lines,
+    const int *sec_lines_count, const int *comp)
+{
+  graph_node_t *g = calloc(rej_sectors + 1, sizeof(graph_node_t));
+  int *stack = calloc(rej_sectors + 1, sizeof(int));
+  int *sizes = calloc(rej_sectors + 1, sizeof(int));
+  int i, tick = 0;
+  if (! g || ! stack || ! sizes) FatalError("Out of memory (reject graph)");
+
+  for (i = 0; i < rej_sectors; i++) sizes[comp[i]]++;
+
+  for (i = 0; i < rej_sectors; i++)
+  {
+    int depth;
+    if (g[i].index) continue;
+    g[i].index = g[i].low = ++tick;
+    g[i].size = 1;
+    g[i].edge = -1;
+    stack[0] = i;
+    depth = 1;
+
+    while (depth)
+    {
+      int v = stack[depth-1];
+      graph_node_t *node = &g[v];
+
+      if (node->next < sec_lines_count[v])
+      {
+        int edge = sec_lines[v][node->next++];
+        int w = transes[edge].left_sec == v ?
+            transes[edge].right_sec : transes[edge].left_sec;
+        if (edge == node->edge) continue;
+
+        if (! g[w].index)
+        {
+          g[w].index = g[w].low = ++tick;
+          g[w].size = 1;
+          g[w].edge = edge;
+          stack[depth++] = w;
+        }
+        else if (g[w].index < node->low)
+          node->low = g[w].index;
+      }
+      else
+      {
+        depth--;
+        if (depth)
+        {
+          graph_node_t *parent = &g[stack[depth-1]];
+          parent->size += node->size;
+          if (node->low < parent->low) parent->low = node->low;
+          if (node->low >= parent->index)
+          {
+            parent->pairs += parent->separated * node->size;
+            parent->separated += node->size;
+          }
+        }
+      }
+    }
+  }
+
+  for (i = 0; i < rej_sectors; i++)
+  {
+    unsigned long long rest = sizes[comp[i]] - 1 - g[i].separated;
+    order[i].metric = g[i].pairs + g[i].separated * rest;
+  }
+
+  free(sizes);
+  free(stack);
+  free(g);
+}
+
+static int CompareGraphSectors(const void *a, const void *b)
+{
+  const sec_info_t *A = a, *B = b;
+  if (A->metric != B->metric) return A->metric > B->metric ? -1 : 1;
+  return CompareSectors(a, b);
 }
 
 //
@@ -1500,6 +1583,296 @@ static int Find(int *parent, int i)
 }
 
 
+// Group targets by the existing visibility components. Both endpoints of
+// each see-through line belong to the same component. All four sector
+// pairs across different components are already VIS_HIDDEN, so
+// DontBother would always skip those line pairs anyway.
+//
+// Keep the source order and the relative target order unchanged. A
+// contiguous target array also keeps the inner loop free of component
+// tests or linked-list lookups. Do not restrict the solid-line grid:
+// walls from any component can still obstruct a geometric sight test.
+static void PrepareWorkTargets(const int *comp, int *line_map, int count)
+{
+  int i, c, first_comp;
+  int *ends, *next, *targets;
+
+  work_targets = line_map;
+  work_ranges = NULL;
+
+  if (count < 2) return;
+
+  first_comp = comp[transes[line_map[0]].left_sec];
+  for (i = 1; i < count; i++)
+    if (comp[transes[line_map[i]].left_sec] != first_comp)
+      break;
+
+  if (i == count) return;  // single component: use the original scan
+
+  ends = calloc(rej_sectors + 1, sizeof(int));
+  next = calloc(rej_sectors + 1, sizeof(int));
+  targets = calloc(count, sizeof(int));
+  work_ranges = calloc(count, sizeof(work_range_t));
+  if (! ends || ! next || ! targets || ! work_ranges)
+    FatalError("Out of memory (reject components)");
+
+  for (i = 0; i < count; i++)
+    ends[comp[transes[line_map[i]].left_sec]]++;
+
+  // Convert counts into contiguous ranges.
+  for (c = 0; c < rej_sectors; c++)
+  {
+    next[c] = c ? ends[c-1] : 0;
+    ends[c] += next[c];
+  }
+
+  // Stable scatter: each source's grouped position excludes all earlier
+  // targets from the same component, just as the original loop did.
+  for (i = 0; i < count; i++)
+  {
+    int line = line_map[i];
+    c = comp[transes[line].left_sec];
+    work_ranges[i].first = next[c];
+    work_ranges[i].end = ends[c];
+    targets[next[c]++] = line;
+  }
+
+  work_targets = targets;
+  free(next);
+  free(ends);
+}
+
+static int MakeLineOrder(const sec_info_t *order, int **sec_lines,
+    const int *sec_lines_count, unsigned char *in_map, int *line_map)
+{
+  int i, j, count = 0;
+  memset(in_map, 0, num_trans + 1);
+  for (i = 0; i < rej_sectors; i++)
+  {
+    int sec = order[i].sec;
+    for (j = 0; j < sec_lines_count[sec]; j++)
+    {
+      int ln = sec_lines[sec][j];
+      if (! in_map[ln])
+      {
+        in_map[ln] = 1;
+        line_map[count++] = ln;
+      }
+    }
+  }
+  return count;
+}
+
+// Experimental articulation pass. All portal pairs involving each chosen
+// chokepoint are tested in the original orientation before any graph
+// inference. Completed portal lines can be removed from the main work
+// list; their pairs have already been tested or proven by the cache.
+//
+// Only native maps are eligible for the inference experiment. Tagged
+// sectors, explicit blind sectors and known unclosed sectors are not
+// inferred hidden by graph topology. The geometric tests still treat
+// every two-sided opening as potentially open.
+#define MAX_GRAPH_KEYS 32
+
+static int AllowGraphInference(int sec)
+{
+  sector_t *s = LookupSector(sec);
+  return s->tag == 0 && s->special != SPECIAL_BLIND &&
+      !s->warned_unclosed && !EnhancedBlind(sec);
+}
+
+// Graph-wide pretest: each selected portal is a separate work item.
+// If both portals belong to the prepass, test their pair only once.
+// The old source/target orientation is retained exactly.
+typedef struct
+{
+  const int *line_map, *rank, *comp, *sources;
+  const unsigned char *done;
+  int count, source_count, next;
+}
+graph_work_t;
+
+static void *GraphWorker(void *arg)
+{
+  graph_work_t *w = arg;
+  ctx_t ctx;
+  ThreadInit(&ctx);
+
+  for (;;)
+  {
+    int i = __atomic_fetch_add(&w->next, 1, __ATOMIC_RELAXED);
+    int a, j;
+    if (i >= w->source_count) break;
+    a = w->sources[i];
+    for (j = w->count - 1; j >= 0; j--)
+    {
+      int b = w->line_map[j];
+      if (a == b || (w->done[b] && w->rank[b] < w->rank[a]) ||
+          w->comp[transes[b].left_sec] != w->comp[transes[a].left_sec])
+        continue;
+      if (w->rank[a] < w->rank[b] ? TestLinePair(&ctx, a, b) :
+                                     TestLinePair(&ctx, b, a))
+        MarkPairVisible(&transes[a], &transes[b]);
+    }
+  }
+  ThreadFree(&ctx);
+  return NULL;
+}
+
+static void RunGraphWorkers(graph_work_t *w)
+{
+  pthread_t threads[MAX_THREADS];
+  int n = DefaultThreads(), started = 0, t;
+  if (n > w->source_count) n = w->source_count;
+  for (t = 1; t < n; t++)
+  {
+    if (pthread_create(&threads[started], NULL, GraphWorker, w) != 0) break;
+    started++;
+  }
+  GraphWorker(w);
+  for (t = 0; t < started; t++) pthread_join(threads[t], NULL);
+}
+
+// Only use inferred occlusion for native maps without detected overlaps.
+// Also avoid a prepass when most portal pairs cannot benefit because of
+// tagged sectors. These are cost/safety checks, not gameplay changes.
+static int GraphPrepassAllowed(void)
+{
+  int i, eligible = 0;
+  if (num_trans < 1024 || FindLevelLump("ENHANCED")) return 0;
+  for (i = 0; i < num_linedefs; i++)
+    if (LookupLinedef(i)->overlap) return 0;
+  for (i = 0; i < num_trans; i++)
+    if (AllowGraphInference(transes[i].left_sec) &&
+        AllowGraphInference(transes[i].right_sec)) eligible++;
+  return eligible >= num_trans / 2;
+}
+
+static void PreTestChokepoints(const sec_info_t *order, int *line_map,
+    int *count, int **sec_lines, const int *sec_lines_count, const int *comp)
+{
+  int selected[MAX_GRAPH_KEYS], selected_count = 0;
+  int i, j, k, n, sec, source_count = 0;
+  unsigned char *done, *eligible;
+  int *branch, *queue, *rank, *sources;
+  graph_work_t work;
+
+  // Never infer graph occlusion on Enhanced maps with custom topology.
+  for (i = 0; i < rej_sectors && selected_count < MAX_GRAPH_KEYS; i++)
+  {
+    if (order[i].metric < 256) break;
+    if (! AllowGraphInference(order[i].sec)) continue;
+    selected[selected_count++] = order[i].sec;
+  }
+  if (! selected_count) return;
+
+  done = calloc(num_trans + 1, 1);
+  eligible = calloc(rej_sectors + 1, 1);
+  rank = calloc(num_trans + 1, sizeof(int));
+  sources = calloc(num_trans + 1, sizeof(int));
+  branch = calloc(rej_sectors + 1, sizeof(int));
+  queue = calloc(rej_sectors + 1, sizeof(int));
+  if (! done || ! eligible || ! rank || ! sources || ! branch || ! queue)
+    FatalError("Out of memory (reject graph)");
+  for (i = 0; i < rej_sectors; i++) eligible[i] = AllowGraphInference(i);
+  for (i = 0; i < *count; i++) rank[line_map[i]] = i;
+  // Deduplicate all selected portal lines before distributing them.
+  // Resolve all key rows before inferring any hidden sector pairs;
+  // this avoids basing a new inference on another inferred hidden bit.
+  for (i = 0; i < selected_count; i++)
+  {
+    sec = selected[i];
+    for (j = 0; j < sec_lines_count[sec]; j++)
+      done[sec_lines[sec][j]] = 1;
+  }
+  for (i = 0; i < *count; i++)
+    if (done[line_map[i]]) sources[source_count++] = line_map[i];
+
+  work.line_map = line_map;
+  work.rank = rank;
+  work.comp = comp;
+  work.sources = sources;
+  work.done = done;
+  work.count = *count;
+  work.source_count = source_count;
+  work.next = 0;
+  RunGraphWorkers(&work);
+
+  for (i = 0; i < selected_count; i++)
+    for (j = 0; j < rej_sectors; j++)
+      MarkVisibility(selected[i], j, VIS_HIDDEN);
+
+  // Identify branches after removing each articulation sector.
+  // This is an experimental graph inference: only consider tagged-free
+  // endpoints and a tagged-free key, and never overwrite known visible.
+  for (i = 0; i < selected_count; i++)
+  {
+    int groups = 0;
+    sec = selected[i];
+    memset(branch, 0, (size_t) rej_sectors * sizeof(int));
+    branch[sec] = -1;
+    for (j = 0; j < sec_lines_count[sec]; j++)
+    {
+      const trans_t *t = &transes[sec_lines[sec][j]];
+      int v = t->left_sec == sec ? t->right_sec : t->left_sec;
+      int head = 0, tail = 0;
+      if (branch[v]) continue;
+      branch[v] = ++groups;
+      queue[tail++] = v;
+      while (head < tail)
+      {
+        int x = queue[head++];
+        for (k = 0; k < sec_lines_count[x]; k++)
+        {
+          const trans_t *edge = &transes[sec_lines[x][k]];
+          int y = edge->left_sec == x ? edge->right_sec : edge->left_sec;
+          if (branch[y]) continue;
+          branch[y] = groups;
+          queue[tail++] = y;
+        }
+      }
+    }
+    if (groups < 2) continue;
+    for (j = 0; j < rej_sectors; j++)
+    {
+      if (branch[j] <= 0 || TABLE(sec,j) != VIS_HIDDEN || ! eligible[j])
+        continue;
+      for (k = 0; k < rej_sectors; k++)
+        if (branch[k] > 0 && branch[k] != branch[j] &&
+            eligible[k] && TABLE(j,k) == VIS_UNKNOWN)
+          TABLE(j,k) = VIS_HIDDEN;
+    }
+  }
+
+  // All key rows were completed before inferring any hidden bits. During
+  // inference only write the contiguous row, then restore symmetry once.
+  // No worker can be reading the table at this point.
+  for (j = 0; j < rej_sectors; j++)
+    for (k = 0; k < j; k++)
+    {
+      if (TABLE(j,k) == VIS_HIDDEN && TABLE(k,j) == VIS_UNKNOWN)
+        TABLE(k,j) = VIS_HIDDEN;
+      else if (TABLE(k,j) == VIS_HIDDEN && TABLE(j,k) == VIS_UNKNOWN)
+        TABLE(j,k) = VIS_HIDDEN;
+    }
+
+  PrintVerbose("Reject: graph pretested %d chokepoints (%d portal lines)\n",
+      selected_count, source_count);
+
+  // The remaining work is a subset of the original schedule.
+  n = 0;
+  for (i = 0; i < *count; i++)
+    if (! done[line_map[i]]) line_map[n++] = line_map[i];
+  *count = n;
+
+  free(queue);
+  free(branch);
+  free(sources);
+  free(rank);
+  free(eligible);
+  free(done);
+}
+
 // the work: fills 'rej_table' (rej_sectors x rej_sectors)
 static void BuildTable(void)
 {
@@ -1511,7 +1884,7 @@ static void BuildTable(void)
   const pt_t **end_pt;          // two per linedef
   pt_sort_t *sorted;
 
-  int *parent;
+  int *parent, *comp;
   sec_info_t *order;
   int *sec_lines_count;
   int *line_map = NULL;
@@ -1594,6 +1967,10 @@ static void BuildTable(void)
       S->id = num_solid++;
       S->start = s;
       S->end   = e;
+      S->loX = (double)((s->x < e->x) ? s->x : e->x);
+      S->hiX = (double)((s->x > e->x) ? s->x : e->x);
+      S->loY = (double)((s->y < e->y) ? s->y : e->y);
+      S->hiY = (double)((s->y > e->y) ? s->y : e->y);
     }
   }
 
@@ -1626,22 +2003,18 @@ static void BuildTable(void)
   }
 
   // different components can never see each other
-  {
-    int *comp = calloc(rej_sectors + 1, sizeof(int));
-    if (! comp) FatalError("Out of memory (reject)");
+  comp = calloc(rej_sectors + 1, sizeof(int));
+  if (! comp) FatalError("Out of memory (reject)");
 
-    for (i = 0; i < rej_sectors; i++) comp[i] = Find(parent, i);
+  for (i = 0; i < rej_sectors; i++) comp[i] = Find(parent, i);
 
-    for (i = 0; i < rej_sectors; i++)
-      for (j = 0; j < i; j++)
-        if (comp[i] != comp[j])
-        {
-          TABLE(i, j) = VIS_HIDDEN;
-          TABLE(j, i) = VIS_HIDDEN;
-        }
-
-    free(comp);
-  }
+  for (i = 0; i < rej_sectors; i++)
+    for (j = 0; j < i; j++)
+      if (comp[i] != comp[j])
+      {
+        TABLE(i, j) = VIS_HIDDEN;
+        TABLE(j, i) = VIS_HIDDEN;
+      }
 
   // sectors without see-through lines are hidden from everything else
   for (i = 0; i < rej_sectors; i++)
@@ -1659,7 +2032,6 @@ static void BuildTable(void)
   if (num_trans > 1 && num_solid >= 0)
   {
     int progress_step;
-    long long total = (long long) num_trans * (num_trans - 1) / 2;
 
     // ---- lines per sector, then order the lines
     //      (sectors with most lines first; only a speed hint)
@@ -1690,36 +2062,31 @@ static void BuildTable(void)
     }
 
     qsort(order, rej_sectors, sizeof(sec_info_t), CompareSectors);
+    line_map_size = MakeLineOrder(order, sec_lines, sec_lines_count, in_map, line_map);
 
-    for (i = 0; i < rej_sectors; i++)
+    if (GraphPrepassAllowed())
     {
-      int s = order[i].sec;
-
-      for (j = 0; j < sec_lines_count[s]; j++)
+      // GraphMetrics indexes by original sector ID.
+      for (i = 0; i < rej_sectors; i++)
       {
-        int ln = sec_lines[s][j];
-
-        if (! in_map[ln])
-        {
-          in_map[ln] = 1;
-          line_map[line_map_size++] = ln;
-        }
+        order[i].sec = i;
+        order[i].count = sec_lines_count[i];
       }
+      GraphMetrics(order, sec_lines, sec_lines_count, comp);
+      qsort(order, rej_sectors, sizeof(sec_info_t), CompareGraphSectors);
     }
-
     free(in_map);
-    free(order);
 
-    // ---- solid line grid and line pair cache
+    // ---- solid line grid
 
     BuildGrid(pts, num_pts);
-
-    line_vis = calloc((size_t) (total / 4 + 2), 1);
-    if (! line_vis) FatalError("Out of memory (reject line cache)");
+    PreTestChokepoints(order, line_map, &line_map_size, sec_lines, sec_lines_count, comp);
+    free(order);
 
     progress_step = line_map_size / 50 + 1;
 
-    // ---- the hard part: test all the line pairs
+    // ---- the hard part: test only pairs within the same component
+    PrepareWorkTargets(comp, line_map, line_map_size);
 
     {
       pthread_t threads[MAX_THREADS];
@@ -1752,9 +2119,12 @@ static void BuildTable(void)
 
     for (i = 0; i < rej_sectors; i++) free(sec_lines[i]);
 
+    if (work_targets != line_map) free(work_targets);
+    free(work_ranges);
+    work_targets = NULL;
+    work_ranges = NULL;
+    work_lines = NULL;
     free(line_map);
-    free(line_vis);
-    line_vis = NULL;
 
     free(cell_start);
     free(cell_items);
@@ -1765,6 +2135,7 @@ static void BuildTable(void)
     for (i = 0; i < rej_sectors; i++) free(sec_lines[i]);
   }
 
+  free(comp);
   free(parent);
   free(sec_lines_count);
   free(sec_fill);

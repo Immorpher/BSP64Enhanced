@@ -407,6 +407,7 @@ vertex_t *LookupVertex(int index);
 linedef_t *LookupLinedef(int index);
 sidedef_t *LookupSidedef(int index);
 sector_t *LookupSector(int index);
+thing_t *LookupThing(int index);
 subsec_t *LookupSubsec(int index);
 
 // check whether the current level already has normal nodes

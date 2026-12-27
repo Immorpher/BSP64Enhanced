@@ -31,10 +31,14 @@
 #define LEGACY_DENSITY 5
 static unsigned char *clip_top, *clip_bottom, *blind_sector, *noflats_sector, *line_options;
 static int metadata_sectors, metadata_lines;
+static unsigned char *donor_only_sector;
 #define ENH_NO_BLOCKMAP 1
 #define ENH_MERGE_SIDES 2
 #define ENH_NO_BSP 4
 
+int EnhancedDonorOnly(int sector) {
+    return donor_only_sector && sector>=0 && sector<metadata_sectors && donor_only_sector[sector];
+}
 int EnhancedBlind(int sector) {
     return sector>=0 && sector<metadata_sectors && blind_sector[sector];
 }
@@ -1618,6 +1622,7 @@ void FalseSurfaceClearRecovery(void) {
     free(blind_sector);blind_sector=NULL;
     free(noflats_sector);noflats_sector=NULL;
     free(line_options);line_options=NULL;
+    free(donor_only_sector);donor_only_sector=NULL;
     metadata_sectors=metadata_lines=0;
 }
 static glbsp_ret_e rec_error(const char *why) {
@@ -1721,6 +1726,13 @@ static glbsp_ret_e normalize_control_outlines(lump_t *meta) {
                 if(si<ns&&sides[si].sector<nsec)mark[sides[si].sector]|=1;
             }
         }
+    }
+    /* Reuse the authoring donor/receptor classification for the
+       BLOCKMAP bounds pass, before outline normalization adds other bits. */
+    if(!cur_info->no_block_rem){
+        donor_only_sector=calloc(nsec?nsec:1,1);
+        if(!donor_only_sector){result=rec_error("out of memory marking donors");goto done;}
+        for(i=0;i<nsec;i++)donor_only_sector[i]=(mark[i]==1);
     }
     for(i=0;i<nl;i++){
         raw_linedef_t l=lines[i];

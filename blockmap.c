@@ -43,6 +43,10 @@
 
 #define DEBUG_BLOCKMAP  0
 
+#ifndef DIAGONAL_DIRECT_CELLS
+#define DIAGONAL_DIRECT_CELLS 9
+#endif
+
 
 static int block_x, block_y;
 static int block_w, block_h;
@@ -61,6 +65,10 @@ static int block_compression;
 static int block_overflowed;
 
 #define DUMMY_DUP  0xFFFF
+#ifndef BLOCK_SIGNED_MAX
+#define BLOCK_SIGNED_MAX  32767
+#endif
+#define BLOCK_WORD_MAX    65535
 
 
 //
@@ -759,6 +767,23 @@ static void BlockAddLine(linedef_t *L)
     return;
   }
 
+  // For small rectangles, the direct clip is cheaper than finding row spans.
+  if ((bx2 - bx1 + 1) * (by2 - by1 + 1) <= DIAGONAL_DIRECT_CELLS)
+  {
+    for (by=by1; by <= by2; by++)
+    {
+      int miny = block_y + by * 128;
+      for (bx=bx1; bx <= bx2; bx++)
+      {
+        int minx = block_x + bx * 128;
+        if (CheckLinedefInsideBox(minx, miny, minx + 127, miny + 127,
+              x1, y1, x2, y2))
+          BlockAdd(by * block_w + bx, line_index);
+      }
+    }
+    return;
+  }
+
   // Handle diagonals by walking narrow row spans, not the full rectangle.
   {
     double slope = (double)(x2 - x1) / (y2 - y1);
@@ -844,12 +869,141 @@ static int BlockReverseCompare(const void *p1, const void *p2)
   return ai - bi;
 }
 
+// How many ordered linedefs are shared at the ends of two maximal lists?
+static int CommonSuffix(int a, int b)
+{
+  const uint16_g *A = block_lines[a], *B = block_lines[b];
+  int an = A[BK_NUM], bn = B[BK_NUM], n = 0;
+  while (n < an && n < bn &&
+         A[BK_FIRST+an-1-n] == B[BK_FIRST+bn-1-n])
+    n++;
+  return n;
+}
+
+// For a candidate last root, every earlier list starts before that root.
+// Move suffixes which can use another root there instead. The shortest
+// remaining suffix determines the last offset. If necessary, split off a
+// chain of short exclusive suffixes into one additional list, still sharing
+// their common tail. Select the least extra storage that fits the limit.
+static int RescueSuffixOrder(int *owner, int *offsets, uint16_g *order,
+    int size)
+{
+  int i, prev = -1, last = -1, split = -1, best_extra = INT_MAX;
+  int *shared = UtilCalloc(block_count * sizeof(int));
+  int *alternate = UtilCalloc(block_count * sizeof(int));
+  int *shortest = UtilCalloc(block_count * sizeof(int));
+
+  // In reverse lexicographic order a nearest maximal neighbor shares the
+  // longest possible suffix. A shorter suffix may use either root.
+  qsort(order, block_count, sizeof(*order), BlockReverseCompare);
+  for (i=0; i<block_count; i++)
+  {
+    int blk = order[i];
+    if (owner[blk] != blk) continue;
+    shortest[blk] = block_lines[blk][BK_NUM];
+    if (prev >= 0)
+    {
+      int common = CommonSuffix(prev, blk);
+      if (common > shared[prev])
+      {
+        shared[prev] = common;
+        alternate[prev] = blk;
+      }
+      if (common > shared[blk])
+      {
+        shared[blk] = common;
+        alternate[blk] = prev;
+      }
+    }
+    prev = blk;
+  }
+
+  // Completed exclusive suffixes of a root appear in decreasing length.
+  // At each distinct length n, consider detaching this suffix and all
+  // shorter exclusive suffixes. Only the longest detached list is stored.
+  for (i=0; i<block_count; i++)
+  {
+    int blk = order[i], root = owner[blk], n;
+    if (root < 0) continue;
+    n = block_lines[blk][BK_NUM];
+    if (n <= shared[root] || n >= shortest[root]) continue;
+    if (size + n + 1 <= BLOCK_WORD_MAX &&
+        size + n - shortest[root] <= BLOCK_SIGNED_MAX &&
+        n + 1 < best_extra)
+    {
+      best_extra = n + 1;
+      last = root;
+      split = blk;
+    }
+    shortest[root] = n;
+  }
+
+  // Prefer moving just the root, without allocating any extra words.
+  for (i=0; i<block_count; i++)
+  {
+    int root = order[i];
+    if (owner[root] == root &&
+        size - shortest[root] - 1 <= BLOCK_SIGNED_MAX)
+    {
+      best_extra = 0;
+      last = root;
+      split = -1;
+      break;
+    }
+  }
+
+  if (last >= 0)
+  {
+    int pos, cur = 4 + block_count + 1;
+    int split_len = split < 0 ? -1 : block_lines[split][BK_NUM];
+
+    // Snapshot the new ownership of every original cell. The moved list
+    // (if any) is its own root, including all exact duplicate references.
+    for (i=0; i<block_count; i++)
+    {
+      int n;
+      if (owner[i] != last) continue;
+      n = block_lines[i][BK_NUM];
+      if (n <= shared[last])
+        owner[i] = alternate[last];
+      else if (split >= 0 && n <= split_len)
+        owner[i] = split;
+    }
+
+    qsort(order, block_count, sizeof(*order), BlockCompare);
+    for (pos=0; pos<block_count && order[pos]!=last; pos++) {}
+    assert(pos < block_count);
+    memmove(order+pos, order+pos+1, (block_count-pos-1)*sizeof(*order));
+    order[block_count-1] = last;
+
+    for (i=0; i<block_count; i++)
+    {
+      int blk = order[i];
+      if (owner[blk]!=blk) continue;
+      offsets[blk] = cur;
+      cur += block_lines[blk][BK_NUM] + 1;
+    }
+    assert(cur == size + best_extra);
+    size = cur;
+    PrintVerbose("Blockmap: recovered signed offsets with exact tail packing (+%d words)\n",
+        best_extra);
+  }
+  else
+    size = -1;
+
+  UtilFree(shared);
+  UtilFree(alternate);
+  UtilFree(shortest);
+  return size;
+}
+
 // Inspired by ZokumBSP and VigilantBSP subset compression, but ONLY exact ordered suffixes
 // are shared. Doom 64 has no dummy list header, so an offset into the tail
 // reads exactly the same linedefs in exactly the same order until -1.
 // Do not change the origin search objective in this pass: keep the legacy
 // chosen grid, then pack its lists more tightly. If extra sharing would put
-// a pointer outside the original engine's signed range, use legacy packing.
+// a pointer outside the original engine's signed range, try a limit-aware
+// tail arrangement before using legacy packing.
 static int TrySuffixBlockmap(void)
 {
   int i, prev = -1, suffixes = 0;
@@ -906,8 +1060,23 @@ static int TrySuffixBlockmap(void)
     cur_offset += block_lines[blk][BK_NUM] + 1;
   }
 
-  if (cur_offset > 65535)
+  if (cur_offset > BLOCK_WORD_MAX)
     goto fallback;
+
+  // Most maps use the exact previous packing, byte for byte.
+  for (i=0; cur_offset > BLOCK_SIGNED_MAX + 1 && i<block_count; i++)
+  {
+    int root = owner[i];
+    int ptr = root < 0 ? 4 + block_count :
+        offsets[root] + block_lines[root][BK_NUM] - block_lines[i][BK_NUM];
+    if (ptr > BLOCK_SIGNED_MAX)
+    {
+      cur_offset = RescueSuffixOrder(owner, offsets, order, cur_offset);
+      if (cur_offset < 0)
+        goto fallback;
+      break;
+    }
+  }
 
   for (i=0; i<block_count; i++)
   {
@@ -917,7 +1086,7 @@ static int TrySuffixBlockmap(void)
     else if (root != i)
       offsets[i] = offsets[root] +
         block_lines[root][BK_NUM] - block_lines[i][BK_NUM];
-    if (offsets[i] > 32767)
+    if (offsets[i] > BLOCK_SIGNED_MAX)
       goto fallback;
   }
 
@@ -1031,9 +1200,8 @@ static void CompressBlockmap(void)
     new_size  += count;
   }
 
-  if (cur_offset > 65535)
+  if (cur_offset > BLOCK_WORD_MAX)
   {
-    MarkSoftFailure(LIMIT_BLOCKMAP);
     block_overflowed = TRUE;
     return;
   }
@@ -1230,8 +1398,8 @@ void InitBlockmap(void)
 
 // The size of the compressed blockmap depends on where the 128 unit grid
 // starts.  Every origin from (minx-127, miny-127) up to (minx, miny) is
-// tried (16384 of them) and the one giving the smallest lump is used.  Each
-// trial builds the block lists in private memory and only counts the bytes
+// tried (16384 of them) and the one giving the smallest lump is used. Each
+// trial interns exact lists in private memory and only counts the words
 // the compressed lump would take (header, offsets, one null list and every
 // distinct list once). Keep this legacy score to preserve the chosen origin;
 // exact suffix sharing is applied only after the search. Trials are shared out over
@@ -1256,33 +1424,156 @@ static int s_total;
 static int s_next;           // next trial to hand out (atomic)
 static int *s_trial_ids;
 static int s_work_count;
+static int *s_representative;
+static int *s_alternate;
+static sline_t *s_diagonals;
+static int s_diag_count;
+static int s_mixed_step;
+static int s_endpoints_inside;
+static int s_rescue;          // only search signed-compatible exact packings on retry
+
+// Intern exact lists, processing linedefs in reverse order. Each node is
+// a unique extension of a suffix by a source line, with 0 representing the
+// empty list. Nodes created during the current line have IDs >= line_start;
+// older extensions cannot match. This leaves room for the parent (tail) ID
+// without extra storage or a branch in the per-cell scoring hot path.
+typedef struct
+{
+  int tail;
+  int length;
+  int extension;
+}
+snode_t;
 
 typedef struct
 {
-  int *pb;               // (block, line) pairs in line order
-  int *pl;
-  int pcap;
-
-  int *cnt;              // per block count / start of its list
-  int *start;
-  uint16_g *flat;
-  int *table;            // hash table of block numbers
-  int ccap;              // capacity of cnt / start / table
-  int tcap;
+  int *head;
+  int ccap;
+  snode_t *nodes;
+  int ncap;
+  int used;
 }
 sctx_t;
 
-static void SearchEmit(sctx_t *c, int *n, int blk, int line)
+static INLINE_G void SearchEmit(sctx_t *c, int blk, int line_start)
 {
-  if (*n == c->pcap)
+  int tail = c->head[blk];
+  int next = c->nodes[tail].extension;
+
+  if (next < line_start)
   {
-    c->pcap = c->pcap ? c->pcap * 2 : 4096;
-    c->pb = UtilRealloc(c->pb, c->pcap * sizeof(int));
-    c->pl = UtilRealloc(c->pl, c->pcap * sizeof(int));
+    if (c->used == c->ncap)
+    {
+      c->ncap *= 2;
+      c->nodes = UtilRealloc(c->nodes, c->ncap * sizeof(snode_t));
+    }
+    next = c->used++;
+    c->nodes[next].tail = tail;
+    c->nodes[next].length = c->nodes[tail].length + 1;
+    c->nodes[next].extension = 0;
+    c->nodes[tail].extension = next;
   }
-  c->pb[*n] = blk;
-  c->pl[*n] = line;
-  (*n)++;
+  c->head[blk] = next;
+}
+
+// The endpoints of a diagonal in a 2x2 block rectangle occupy
+// opposite corner cells. In either remaining cell, each endpoint is
+// outside a different edge. The old clipper accepts exactly when clipping
+// its FIRST endpoint to its violated edge puts it inside the other edge.
+// If not, both endpoints are now outside that edge and it rejects.
+// Preserve its truncation toward zero: floor(n/d) <= k iff n < (k+1)*d.
+// All distances are at most 255 in this case; products fit in int.
+static INLINE_G int ShortDiagonalOtherCell(const sline_t *L, int x, int y)
+{
+  int dx = L->x2-L->x1, dy = L->y2-L->y1;
+  if (L->y1 < y || L->y1 > y+127)
+  {
+    int dist = L->y1 < y ? y-L->y1 : L->y1-y-127;
+    int room = dx > 0 ? x+128-L->x1 : L->x1-x+1;
+    return abs(dx)*dist < room*abs(dy);
+  }
+  else
+  {
+    int dist = L->x1 < x ? x-L->x1 : L->x1-x-127;
+    int room = dy > 0 ? y+128-L->y1 : L->y1-y+1;
+    return abs(dy)*dist < room*abs(dx);
+  }
+}
+
+// On retry, the interned lists form an exact reverse trie. Every maximal
+// completed list is a stored root; any shorter completed list is a suffix.
+// Tag each prefix with its unique maximal root, or -1 when shared. This
+// scores the same optimal last-root / one detached chain cases as the
+// writer, without sorting or reconstructing block lists for each origin.
+static long SignedTrialScore(sctx_t *c, int count)
+{
+  int i, max_len = 0;
+  long base = 4 + count + 1;
+  long dup = base, suffix = base, best = LONG_MAX;
+
+  for (i=0; i<c->used; i++) c->nodes[i].extension = 0;
+  for (i=0; i<count; i++)
+  {
+    snode_t *n = &c->nodes[c->head[i]];
+    if (n->length > 0)
+    {
+      if (dup <= BLOCK_WORD_MAX) dup += n->length + 1;
+      if (n->length > max_len) max_len = n->length;
+      n->length = -n->length;
+    }
+  }
+
+  // Duplicate-only packing puts a longest list last.
+  if (dup <= BLOCK_WORD_MAX && dup-max_len-1 <= BLOCK_SIGNED_MAX)
+    best = dup;
+
+  // Parents always have smaller IDs. Process children first so we know
+  // whether each prefix belongs to one or several completed maximal lists.
+  for (i=c->used-1; i>0; i--)
+  {
+    snode_t *n = &c->nodes[i], *tail = &c->nodes[n->tail];
+    if (n->length < 0 && !n->extension)
+    {
+      n->extension = i;
+      if (suffix <= BLOCK_WORD_MAX) suffix += 1 - n->length;
+    }
+    if (n->extension)
+    {
+      if (!tail->extension)
+        tail->extension = n->extension;
+      else if (tail->extension != n->extension)
+        tail->extension = -1;
+    }
+  }
+  if (suffix > BLOCK_WORD_MAX || suffix >= best)
+    return best == LONG_MAX ? -1 : best;
+
+  // A unique completed suffix chain is visited longest to shortest.
+  // Reuse the no-longer-needed tail field of its root to remember the
+  // previous length. Detach at most one (nested) chain into its own list.
+  for (i=c->used-1; i>0; i--)
+  {
+    snode_t *n = &c->nodes[i];
+    int root = n->extension, len = -n->length;
+    if (len <= 0 || root <= 0) continue;
+    if (root == i)
+      n->tail = len;
+    else
+    {
+      int prev_len = c->nodes[root].tail;
+      long size = suffix + len + 1;
+      if (size <= BLOCK_WORD_MAX && size-prev_len-1 <= BLOCK_SIGNED_MAX &&
+          size < best)
+        best = size;
+      c->nodes[root].tail = len;
+    }
+  }
+  for (i=1; i<c->used; i++)
+    if (c->nodes[i].extension == i &&
+        suffix-c->nodes[i].tail-1 <= BLOCK_SIGNED_MAX)
+      return suffix;
+
+  return best == LONG_MAX ? -1 : best;
 }
 
 // size of the compressed lump for one origin, or -1 when it does not fit
@@ -1291,27 +1582,35 @@ static long SearchTrial(sctx_t *c, int ox, int oy)
   int w = ((s_maxx - ox) / 128) + 1;
   int h = ((s_maxy - oy) / 128) + 1;
   int count = w * h;
-  int n = 0;
-  int i, j, tmask;
+  int i;
   long size;
 
-  if (count > s_limit)
+  if (count > s_limit || count > 65530)
     return -1;
 
   if (count > c->ccap)
   {
-    int tc = 16;
-    while (tc < count * 2) tc *= 2;
     c->ccap = count;
-    c->tcap = tc;
-    c->cnt   = UtilRealloc(c->cnt,   count * sizeof(int));
-    c->start = UtilRealloc(c->start, (count + 1) * sizeof(int));
-    c->table = UtilRealloc(c->table, tc * sizeof(int));
+    c->head = UtilRealloc(c->head, count * sizeof(int));
   }
+  if (!c->ncap)
+  {
+    c->ncap = 4096;
+    c->nodes = UtilRealloc(c->nodes, c->ncap * sizeof(snode_t));
+  }
+  memset(c->head, 0, count * sizeof(int));
+  c->used = 1;
+  c->nodes[0].length = 0;
+  c->nodes[0].extension = 0;
 
-  for (i=0; i < s_num; i++)
+  // Each source linedef is visited exactly once in descending list order.
+  // A tail only needs to remember its most recent extension, because we
+  // never revisit a previous line. Compare its ID to the current line's
+  // starting ID rather than loading the extension's linedef index.
+  for (i=s_num-1; i >= 0; i--)
   {
     const sline_t *L = &s_lines[i];
+    int line_start = c->used;
 
     int bx1 = (MIN(L->x1, L->x2) - ox) / 128;
     int by1 = (MIN(L->y1, L->y2) - oy) / 128;
@@ -1330,14 +1629,59 @@ static long SearchTrial(sctx_t *c, int ox, int oy)
     if (by1 == by2)
     {
       for (bx=bx1; bx <= bx2; bx++)
-        SearchEmit(c, &n, by1 * w + bx, L->index);
+        SearchEmit(c, by1 * w + bx, line_start);
       continue;
     }
 
     if (bx1 == bx2)
     {
       for (by=by1; by <= by2; by++)
-        SearchEmit(c, &n, by * w + bx1, L->index);
+        SearchEmit(c, by * w + bx1, line_start);
+      continue;
+    }
+
+    // When the endpoint rectangle is exactly 2x2, the two opposite
+    // corner cells containing the endpoints are necessarily accepted.
+    // Only the other two cells need the legacy integer clipper.
+    if (s_endpoints_inside && bx2 == bx1 + 1 && by2 == by1 + 1)
+    {
+      int minx = ox + bx1 * 128, miny = oy + by1 * 128;
+      int positive = (L->x1 < L->x2) == (L->y1 < L->y2);
+      int first = by1*w+bx1, second = first+w;
+      if (positive)
+      {
+        SearchEmit(c, first, line_start);
+        if (ShortDiagonalOtherCell(L,minx+128,miny))
+          SearchEmit(c,first+1,line_start);
+        if (ShortDiagonalOtherCell(L,minx,miny+128))
+          SearchEmit(c,second,line_start);
+        SearchEmit(c,second+1,line_start);
+      }
+      else
+      {
+        if (ShortDiagonalOtherCell(L,minx,miny))
+          SearchEmit(c,first,line_start);
+        SearchEmit(c,first+1,line_start);
+        SearchEmit(c,second,line_start);
+        if (ShortDiagonalOtherCell(L,minx+128,miny+128))
+          SearchEmit(c,second+1,line_start);
+      }
+      continue;
+    }
+
+    if ((bx2 - bx1 + 1) * (by2 - by1 + 1) <= DIAGONAL_DIRECT_CELLS)
+    {
+      for (by=by1; by <= by2; by++)
+      {
+        int miny = oy + by * 128;
+        for (bx=bx1; bx <= bx2; bx++)
+        {
+          int minx = ox + bx * 128;
+          if (CheckLinedefInsideBox(minx, miny, minx + 127, miny + 127,
+                L->x1, L->y1, L->x2, L->y2))
+            SearchEmit(c, by * w + bx, line_start);
+        }
+      }
       continue;
     }
 
@@ -1353,79 +1697,99 @@ static long SearchTrial(sctx_t *c, int ox, int oy)
           int minx = ox + bx * 128;
           if (CheckLinedefInsideBox(minx, miny, minx + 127, miny + 127,
                 L->x1, L->y1, L->x2, L->y2))
-            SearchEmit(c, &n, by * w + bx, L->index);
+            SearchEmit(c, by * w + bx, line_start);
         }
       }
     }
   }
 
-  // counting sort into one flat array (keeps the lines in order)
-  memset(c->cnt, 0, count * sizeof(int));
-  for (i=0; i < n; i++)
-    c->cnt[c->pb[i]]++;
+  if (s_rescue)
+    return SignedTrialScore(c, count);
 
-  c->flat = UtilRealloc(c->flat, (n + 1) * sizeof(uint16_g));
-
-  j = 0;
-  for (i=0; i < count; i++)
-  {
-    c->start[i] = j;
-    j += c->cnt[i];
-  }
-  c->start[count] = j;
-
-  // reuse cnt as a fill position
-  for (i=0; i < count; i++)
-    c->cnt[i] = c->start[i];
-
-  for (i=0; i < n; i++)
-    c->flat[c->cnt[c->pb[i]]++] = (uint16_g) c->pl[i];
-
-  // count distinct non-empty lists
-  tmask = c->tcap - 1;
-  for (i=0; i < c->tcap; i++)
-    c->table[i] = -1;
-
+  // Every exact list has one ID, even when that list is shared by many
+  // cells. Only completed lists count. Negating the length marks an ID
+  // as seen; no extensions are made after this point. Keep the legacy
+  // origin objective and tie-breaking unchanged.
   size = 4 + count + 1;
-
   for (i=0; i < count; i++)
   {
-    int len = c->start[i+1] - c->start[i];
-    const uint16_g *a = c->flat + c->start[i];
-    unsigned int hsh = 2166136261u ^ (unsigned int) len;
-    int slot;
-
-    if (len == 0)
-      continue;
-
-    for (j=0; j < len; j++)
-      hsh = (hsh ^ a[j]) * 16777619u;
-
-    slot = (int) (hsh & tmask);
-
-    for (;;)
+    snode_t *node = &c->nodes[c->head[i]];
+    if (node->length > 0)
     {
-      int other = c->table[slot];
-
-      if (other < 0)
-      {
-        c->table[slot] = i;
-        size += len + 1;
-        break;
-      }
-
-      if (c->start[other+1] - c->start[other] == len &&
-          memcmp(c->flat + c->start[other], a, len * sizeof(uint16_g)) == 0)
-        break;   // duplicate
-
-      slot = (slot + 1) & tmask;
+      size += node->length + 1;
+      node->length = -node->length;
     }
   }
 
-  if (size > 65535)
+  if (size > BLOCK_WORD_MAX)
     return -1;
 
   return size;
+}
+
+// Endpoint cell indices and dimensions have already been proved equal.
+// For axis-aligned lines (and diagonals that only span one row or column)
+// this alone guarantees identical ordered block lists. For the remaining
+// diagonals compare the exact legacy clipper results in the two grids.
+// The row span for long lines is the same conservative one as SearchTrial.
+static int OriginDiagonalsEqual(int ox, int oy, int step)
+{
+  int px = ox + (step == 1), py = oy + (step == SEARCH_RANGE);
+  int i;
+
+  for (i=0; i<s_diag_count; i++)
+  {
+    const sline_t *L = s_diagonals + i;
+    int bx1 = (MIN(L->x1,L->x2) - ox) / 128;
+    int bx2 = (MAX(L->x1,L->x2) - ox) / 128;
+    int by1 = (MIN(L->y1,L->y2) - oy) / 128;
+    int by2 = (MAX(L->y1,L->y2) - oy) / 128;
+    int bx, by, direct;
+
+    if (bx1 == bx2 || by1 == by2)
+      continue;
+
+    direct = (bx2-bx1+1)*(by2-by1+1) <= DIAGONAL_DIRECT_CELLS;
+
+    if (bx2 == bx1+1 && by2 == by1+1)
+    {
+      // The two endpoint cells cannot differ. Test only the other two.
+      int positive = (L->x1 < L->x2) == (L->y1 < L->y2);
+      for (by=0; by<2; by++)
+      {
+        int x, y, a, b;
+        bx = positive ? 1-by : by;
+        x = ox + (bx1+bx)*128; y = oy + (by1+by)*128;
+        a = ShortDiagonalOtherCell(L,x,y);
+        x = px + (bx1+bx)*128; y = py + (by1+by)*128;
+        b = ShortDiagonalOtherCell(L,x,y);
+        if (a != b) return FALSE;
+      }
+      continue;
+    }
+
+    for (by=by1; by<=by2; by++)
+    {
+      int f=bx1, l=bx2, pf=bx1, pl=bx2;
+      int y = oy + by*128, yy = py + by*128;
+      if (!direct)
+      {
+        double slope = (double)(L->x2-L->x1)/(L->y2-L->y1);
+        DiagonalRowSpan(ox,y,L->x1,L->y1,slope,bx1,bx2,&f,&l);
+        DiagonalRowSpan(px,yy,L->x1,L->y1,slope,bx1,bx2,&pf,&pl);
+      }
+      for (bx=MIN(f,pf); bx<=MAX(l,pl); bx++)
+      {
+        int x = ox+bx*128, xx = px+bx*128;
+        int a = bx>=f && bx<=l &&
+            CheckLinedefInsideBox(x,y,x+127,y+127,L->x1,L->y1,L->x2,L->y2);
+        int b = bx>=pf && bx<=pl &&
+            CheckLinedefInsideBox(xx,yy,xx+127,yy+127,L->x1,L->y1,L->x2,L->y2);
+        if (a != b) return FALSE;
+      }
+    }
+  }
+  return TRUE;
 }
 
 static void *SearchWorker(void *arg)
@@ -1446,6 +1810,20 @@ static void *SearchWorker(void *arg)
     t = s_trial_ids[work];
     ox = s_minx - (t % SEARCH_RANGE);
     oy = s_miny - (t / SEARCH_RANGE);
+    if (s_mixed_step && s_representative[t] != t)
+    {
+      if (OriginDiagonalsEqual(ox, oy, t-s_representative[t]))
+        continue;
+      // A second adjacent phase (on the other axis) may still be
+      // equivalent even if the preferred neighbor was different.
+      if (s_alternate[t] >= 0 &&
+          OriginDiagonalsEqual(ox, oy, t-s_alternate[t]))
+      {
+        s_representative[t] = s_alternate[t];
+        continue;
+      }
+      s_representative[t] = t;
+    }
     s_result[t] = SearchTrial(&c, ox, oy);
   }
 
@@ -1453,18 +1831,18 @@ static void *SearchWorker(void *arg)
   // (typical for small maps on machines with many cores) never allocates
   // anything, so these can still be NULL.  UtilFree() treats NULL as an
   // internal error, so use plain free() here, which accepts NULL.
-  free(c.pb);   free(c.pl);
-  free(c.cnt);  free(c.start);
-  free(c.flat); free(c.table);
+  free(c.head);
+  free(c.nodes);
 
   return NULL;
 }
 
 // After studying VigilantBSP's origin search, use an exact equivalence:
-// with only axis-aligned included lines, two origins give identical
-// block-list contents whenever every endpoint's cell index and the grid
-// dimensions are identical. Skip repeated trials, not possible origins:
-// their scores are copied back before the original tie-breaking scan.
+// Axis-aligned included lines have identical block-list contents whenever
+// their endpoint cell indices and grid dimensions are unchanged.
+// For mixed geometry use the same cheap endpoint proof on either axis,
+// then have the worker verify diagonal membership before sharing a score.
+// All candidates still participate in the original tie-breaking scan.
 static void MarkOriginChange(int *change, int coord, int min)
 {
   int offset = SEARCH_RANGE - ((coord - min) % SEARCH_RANGE);
@@ -1476,7 +1854,14 @@ static void PrepareOriginTrials(int *representative)
 {
   int xchange[SEARCH_RANGE] = {0}, ychange[SEARCH_RANGE] = {0};
   int xrep[SEARCH_RANGE], yrep[SEARCH_RANGE];
-  int i, t, axis_aligned = TRUE;
+  int i, t, xgaps=0, ygaps=0, diag_cost=0;
+  int axis_aligned;
+
+  s_diag_count = 0;
+  s_mixed_step = 0;
+  s_endpoints_inside = TRUE;
+  s_diagonals = NULL;
+  s_alternate = NULL;
 
   MarkOriginChange(xchange, s_maxx, s_minx);
   MarkOriginChange(ychange, s_maxy, s_miny);
@@ -1486,13 +1871,44 @@ static void PrepareOriginTrials(int *representative)
     const sline_t *l = s_lines + i;
     if (l->x1 != l->x2 && l->y1 != l->y2)
     {
-      axis_aligned = FALSE;
-      break;
+      s_diag_count++;
+      // Approximate how many cells a diagonal can cross. Very long
+      // diagonals are expensive to compare even when few in number.
+      diag_cost += 1 + (abs(l->x2-l->x1)+abs(l->y2-l->y1))/128;
     }
+    // A malformed/outlying endpoint invalidates our endpoint proof.
+    if (MIN(l->x1,l->x2)<s_minx || MAX(l->x1,l->x2)>s_maxx ||
+        MIN(l->y1,l->y2)<s_miny || MAX(l->y1,l->y2)>s_maxy)
+      s_endpoints_inside = FALSE;
     MarkOriginChange(xchange, l->x1, s_minx);
     MarkOriginChange(xchange, l->x2, s_minx);
     MarkOriginChange(ychange, l->y1, s_miny);
     MarkOriginChange(ychange, l->y2, s_miny);
+  }
+
+  axis_aligned = s_diag_count == 0 && s_endpoints_inside;
+  for (i=1; i<SEARCH_RANGE; i++)
+  {
+    if (!xchange[i]) xgaps++;
+    if (!ychange[i]) ygaps++;
+  }
+  // On heavily diagonal maps, probing every possible equivalence can cost
+  // more than scoring each origin. The cheap short-diagonal path still
+  // applies. Restrict pairwise proofs to predominantly orthogonal maps.
+  if (s_diag_count && s_endpoints_inside &&
+      ((s_diag_count <= 8 && diag_cost <= 16) ||
+       diag_cost <= s_num/16))
+    s_mixed_step = xgaps >= ygaps ? (xgaps ? 1 : 0) :
+                                  (ygaps ? SEARCH_RANGE : 0);
+
+  if (s_mixed_step)
+  {
+    int n = 0;
+    s_diagonals = UtilCalloc(s_diag_count*sizeof(*s_diagonals));
+    s_alternate = UtilCalloc(s_total*sizeof(*s_alternate));
+    for (i=0; i<s_num; i++)
+      if (s_lines[i].x1 != s_lines[i].x2 && s_lines[i].y1 != s_lines[i].y2)
+        s_diagonals[n++] = s_lines[i];
   }
 
   for (i=0; i<SEARCH_RANGE; i++)
@@ -1512,19 +1928,35 @@ static void PrepareOriginTrials(int *representative)
       s_result[t] = -1;
       continue;
     }
-    representative[t] = yrep[y] * SEARCH_RANGE + xrep[x];
-    if (representative[t] == t)
+    if (s_mixed_step)
+    {
+      // Compare only a direct predecessor, which is always representable
+      // when this origin is. Its score may itself be shared.
+      int xp = x && !xchange[x] ? t-1 : -1;
+      int yp = y && !ychange[y] ? t-SEARCH_RANGE : -1;
+      int first = s_mixed_step == 1 ? xp : yp;
+      int second = s_mixed_step == 1 ? yp : xp;
+      representative[t] = first >= 0 ? first : (second >= 0 ? second : t);
+      s_alternate[t] = first >= 0 ? second : -1;
       s_trial_ids[s_work_count++] = t;
+    }
+    else
+    {
+      representative[t] = yrep[y] * SEARCH_RANGE + xrep[x];
+      if (representative[t] == t)
+        s_trial_ids[s_work_count++] = t;
+    }
   }
 }
 
-static void SearchBlockmapOrigin(void)
+static int SearchBlockmapOrigin(int rescue)
 {
   int i, t, best, def;
   int num_threads, started = 0;
   int *representative;
   pthread_t threads[64];
 
+  s_rescue = rescue;
   s_num = 0;
   s_lines = UtilCalloc((num_linedefs + 1) * sizeof(sline_t));
 
@@ -1552,6 +1984,7 @@ static void SearchBlockmapOrigin(void)
   representative = UtilCalloc(s_total * sizeof(*representative));
   s_trial_ids = UtilCalloc(s_total * sizeof(*s_trial_ids));
   s_next = 0;
+  s_representative = representative;
   PrepareOriginTrials(representative);
 
   DisplayTicker();
@@ -1572,12 +2005,23 @@ static void SearchBlockmapOrigin(void)
   for (t=0; t < started; t++)
     pthread_join(threads[t], NULL);
 
+  // Representatives always precede their dependent origins. Resolve
+  // chains in ascending order, independent of worker scheduling.
+  started = 0;
   for (t=0; t<s_total; t++)
     if (representative[t] >= 0 && representative[t] != t)
       s_result[t] = s_result[representative[t]];
+    else if (representative[t] == t)
+      started++;
 
   PrintVerbose("Blockmap: evaluated %d distinct origin candidates (of %d)\n",
-      s_work_count, s_total);
+      started, s_total);
+
+  free(s_diagonals);
+  free(s_alternate);
+  s_diagonals = NULL;
+  s_alternate = NULL;
+  s_representative = NULL;
 
   UtilFree(representative);
   UtilFree(s_trial_ids);
@@ -1596,7 +2040,10 @@ static void SearchBlockmapOrigin(void)
       best = t;
   }
 
-  if (best >= 0 && (s_result[def] < 0 || s_result[best] < s_result[def]))
+  if (rescue && best >= 0 && s_result[def] == s_result[best])
+    best = def;
+
+  if (best >= 0 && (rescue || s_result[def] < 0 || s_result[best] < s_result[def]))
   {
     block_x = s_minx - (best % SEARCH_RANGE);
     block_y = s_miny - (best / SEARCH_RANGE);
@@ -1613,6 +2060,184 @@ static void SearchBlockmapOrigin(void)
   UtilFree(s_lines);
   s_result = NULL;
   s_lines = NULL;
+  s_rescue = FALSE;
+  return best >= 0;
+}
+
+/* The BSP (including its root bounds) must still see the full authored
+ * map. Only the final collision grid may be smaller. The default pass
+ * is intentionally conservative: donor/receptor links alone do not prove
+ * that a sector is inaccessible to gameplay. */
+static void BoundsAdd(bbox_t *b, int x, int y)
+{
+  b->minx = MIN(b->minx, x); b->miny = MIN(b->miny, y);
+  b->maxx = MAX(b->maxx, x); b->maxy = MAX(b->maxy, y);
+}
+
+static void BoundsAddLine(bbox_t *b, const linedef_t *l)
+{
+  BoundsAdd(b, (int)floor(MIN(l->start->x, l->end->x)),
+               (int)floor(MIN(l->start->y, l->end->y)));
+  BoundsAdd(b, (int)ceil(MAX(l->start->x, l->end->x)),
+               (int)ceil(MAX(l->start->y, l->end->y)));
+}
+
+static boolean_g BoundsOverlap(const bbox_t *a, const bbox_t *b)
+{
+  return a->minx <= b->maxx && a->maxx >= b->minx &&
+         a->miny <= b->maxy && a->maxy >= b->miny;
+}
+
+static int DonorBoundsRoot(int *parent, int s)
+{
+  while (parent[s]!=s)
+  {
+    parent[s]=parent[parent[s]];
+    s=parent[s];
+  }
+  return s;
+}
+
+static void TrimDonorBlockmapBounds(void)
+{
+  const bbox_t empty = { SHRT_MAX, SHRT_MAX, SHRT_MIN, SHRT_MIN };
+  bbox_t keep = empty, old = block_map_bbox;
+  bbox_t *sectors;
+  unsigned char *candidate;
+  int *parent;
+  int i, n = 0, removed = 0;
+  int old_w = block_w, old_h = block_h;
+
+  if (cur_info->no_block_rem)
+    return;
+
+  /* Require explicit authoring metadata on every control-sector line.
+     Do not infer donor status from automatic line removal, nor from a
+     sector tag, since either can also describe ordinary gameplay. */
+  for (i=0; i<num_sectors; i++)
+    if (EnhancedDonorOnly(i) && EnhancedBlind(i)) n++;
+  if (!n) return;
+
+  candidate = UtilCalloc(num_sectors * sizeof(*candidate));
+  sectors = UtilCalloc(num_sectors * sizeof(*sectors));
+  parent = UtilCalloc(num_sectors * sizeof(*parent));
+  for (i=0; i<num_sectors; i++)
+  {
+    candidate[i] = EnhancedDonorOnly(i) && EnhancedBlind(i);
+    sectors[i] = empty;
+    parent[i] = i;
+  }
+
+  /* A connected group is eligible only as a whole. This permits paired
+     wall-band donors, while keeping any donor joined to a playable room. */
+  for (i=0; i<num_linedefs; i++)
+  {
+    linedef_t *l = LookupLinedef(i);
+    int a = l->right && l->right->sector ? l->right->sector->index : -1;
+    int b = l->left && l->left->sector ? l->left->sector->index : -1;
+    if (a>=0 && b>=0 && !l->zero_len)
+      parent[DonorBoundsRoot(parent, a)] = DonorBoundsRoot(parent, b);
+  }
+  for (i=0; i<num_sectors; i++)
+    if (!candidate[i]) candidate[DonorBoundsRoot(parent,i)] = 0;
+
+  for (i=0; i<num_linedefs; i++)
+  {
+    linedef_t *l = LookupLinedef(i);
+    int a = l->right && l->right->sector ? DonorBoundsRoot(parent,l->right->sector->index) : -1;
+    int b = l->left && l->left->sector ? DonorBoundsRoot(parent,l->left->sector->index) : -1;
+    if (l->zero_len) continue;
+
+    /* A line still in the BLOCKMAP disqualifies the entire group.
+       Native or enhanced No Blockmap is acceptable, but it must be
+       an explicit exclusion. */
+    if (!(l->specials[1] & LINEFLAG_NO_BLOCKMAP) &&
+        !EnhancedNoBlockmap(l->source_index))
+    {
+      if (a>=0) candidate[a]=0;
+      if (b>=0) candidate[b]=0;
+    }
+    if (a>=0) BoundsAddLine(&sectors[a], l);
+    if (b>=0 && b!=a) BoundsAddLine(&sectors[b], l);
+  }
+
+  /* Keep all non-donor geometry, including disconnected playable rooms,
+     collision-only lines and lines automatically dropped from BLOCKMAP. */
+  for (i=0; i<num_linedefs; i++)
+  {
+    linedef_t *l = LookupLinedef(i);
+    int a = l->right && l->right->sector ? DonorBoundsRoot(parent,l->right->sector->index) : -1;
+    int b = l->left && l->left->sector ? DonorBoundsRoot(parent,l->left->sector->index) : -1;
+    if (l->zero_len) continue;
+    if ((a<0 || !candidate[a]) && (b<0 || !candidate[b]))
+      BoundsAddLine(&keep, l);
+  }
+
+  /* A thing (including teleport destinations) in a detached control
+     room is evidence it may be used by gameplay. Including ALL thing
+     coordinates in the retained rectangle also handles unowned things.
+     Out-of-map thing placement is not changed by this pass. */
+  if (keep.minx > keep.maxx) goto done;
+  for (i=0; i<num_things; i++)
+  {
+    thing_t *t = LookupThing(i);
+    if (t->x < old.minx || t->x > old.maxx ||
+        t->y < old.miny || t->y > old.maxy)
+      goto done;
+    BoundsAdd(&keep, t->x, t->y);
+  }
+
+  {
+    bbox_t playable = keep;
+    for (i=0; i<num_sectors; i++)
+      if (candidate[i] && sectors[i].minx<=sectors[i].maxx)
+      {
+        if (BoundsOverlap(&playable, &sectors[i]))
+        {
+          BoundsAdd(&keep, sectors[i].minx, sectors[i].miny);
+          BoundsAdd(&keep, sectors[i].maxx, sectors[i].maxy);
+        }
+        else removed++;
+      }
+  }
+
+  if (!removed) goto done;
+
+  /* Retain one extra block of breathing room towards removed geometry,
+     but never enlarge the original map limits. */
+  keep.minx = MAX(old.minx, keep.minx-128);
+  keep.miny = MAX(old.miny, keep.miny-128);
+  keep.maxx = MIN(old.maxx, keep.maxx+128);
+  keep.maxy = MIN(old.maxy, keep.maxy+128);
+  if (keep.minx==old.minx && keep.miny==old.miny &&
+      keep.maxx==old.maxx && keep.maxy==old.maxy) goto done;
+
+  block_map_bbox = keep;
+  block_x = keep.minx - (keep.minx & 7);
+  block_y = keep.miny - (keep.miny & 7);
+  block_w = (keep.maxx - block_x)/128+1;
+  block_h = (keep.maxy - block_y)/128+1;
+  block_count = block_w * block_h;
+  block_mid_x = (keep.minx+keep.maxx)/2;
+  block_mid_y = (keep.miny+keep.maxy)/2;
+  PrintVerbose("BLOCKMAP donor bounds: %dx%d -> %dx%d (%d detached donor groups)\n",
+      old_w, old_h, block_w, block_h, removed);
+
+done:
+  UtilFree(parent);
+  UtilFree(sectors);
+  UtilFree(candidate);
+}
+
+// The original engine reads each pointer as a signed short. A list may
+// extend beyond the signed limit; only the starting offset has to fit.
+static int MaxBlockOffset(void)
+{
+  int i, max = 0;
+  if (block_overflowed) return BLOCK_WORD_MAX + 1;
+  for (i=0; i<block_count; i++)
+    if (block_ptrs[i] > max) max = block_ptrs[i];
+  return max;
 }
 
 //
@@ -1620,7 +2245,10 @@ static void SearchBlockmapOrigin(void)
 //
 void PutBlockmap(void)
 {
+  int search_origins, max_offset;
   block_overflowed = FALSE;
+
+  TrimDonorBlockmapBounds();
 
   // truncate blockmap if too large.  We're limiting the number of
   // blocks to around 16000 (user changeable), this leaves about 48K
@@ -1638,12 +2266,53 @@ void PutBlockmap(void)
     PrepareHangSafety();
   }
 
-  // look for the grid origin that gives the smallest lump
-  if (! cur_info->no_origin_search && ! cur_info->fast &&
-      block_count <= cur_info->block_limit && num_linedefs > 0)
-    SearchBlockmapOrigin();
+  // Keep the established origin objective for ordinary maps.
+  search_origins = !cur_info->no_origin_search && !cur_info->fast &&
+      block_count <= cur_info->block_limit && num_linedefs > 0;
+  if (search_origins)
+    SearchBlockmapOrigin(FALSE);
 
   CreateBlockmap();
+  CompressBlockmap();
+
+  // Only if the actual packing cannot be read by the original engine,
+  // rerun the exhaustive origin search with exact signed-aware scoring.
+  // Keep the old unsigned output (or empty overflow result) if no signed
+  // packing exists. Respect -xo / -fast and use the same collision rules.
+  max_offset = MaxBlockOffset();
+  if (search_origins && max_offset > BLOCK_SIGNED_MAX)
+  {
+    int old_x = block_x, old_y = block_y, old_w = block_w, old_h = block_h;
+    int old_count = block_count;
+    PrintVerbose("Blockmap: searching for signed-compatible offsets\n");
+    if (SearchBlockmapOrigin(TRUE))
+    {
+      int new_x = block_x, new_y = block_y, new_w = block_w, new_h = block_h;
+      // Free the old lists using their allocation's original cell count.
+      block_count = old_count;
+      FreeBlockmap();
+      block_x = new_x; block_y = new_y;
+      block_w = new_w; block_h = new_h;
+      block_count = new_w * new_h;
+      block_overflowed = FALSE;
+      CreateBlockmap();
+      CompressBlockmap();
+      max_offset = MaxBlockOffset();
+      if (max_offset > BLOCK_SIGNED_MAX)
+      {
+        // Never replace the established fallback with an unverified
+        // alternative if the estimated and actual packings disagree.
+        PrintVerbose("Blockmap: signed score disagreed with actual packing; restoring original grid\n");
+        FreeBlockmap();
+        block_x = old_x; block_y = old_y;
+        block_w = old_w; block_h = old_h; block_count = old_count;
+        block_overflowed = FALSE;
+        CreateBlockmap();
+        CompressBlockmap();
+        max_offset = MaxBlockOffset();
+      }
+    }
+  }
 
   if (block_keep)
   {
@@ -1651,12 +2320,14 @@ void PutBlockmap(void)
     block_keep = NULL;
   }
 
-  // -AJA- second phase: compress the blockmap.  We do this by sorting
-  //       the blocks, which is a typical way to detect duplicates in
-  //       a large list.
+  if (max_offset > BLOCK_SIGNED_MAX)
+  {
+    MarkSoftFailure(LIMIT_BLOCKMAP);
+    if (!block_overflowed)
+      PrintWarn("BLOCKMAP offset %d exceeds the original Doom 64 limit (%d words); "
+          "retaining the unsigned blockmap\n", max_offset, BLOCK_SIGNED_MAX);
+  }
 
-  CompressBlockmap();
- 
   // final phase: write it out in the correct format
 
   WriteBlockmap();

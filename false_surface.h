@@ -5,6 +5,7 @@ glbsp_ret_e FalseSurfaceCheck(void);
 glbsp_ret_e FalseSurfaceBuild(void);
 void FalseSurfaceClearRecovery(void);
 int EnhancedBlind(int sector);
+int EnhancedDonorOnly(int sector);
 int EnhancedNoBlockmap(int line);
 int EnhancedMergeSides(int line);
 int EnhancedNoBsp(int line);

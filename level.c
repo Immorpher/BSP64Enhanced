@@ -184,6 +184,9 @@ sidedef_t *LookupSidedef(int index)
 sector_t *LookupSector(int index)
   LOOKERUPPER(lev_sectors, num_sectors, "sector")
   
+thing_t *LookupThing(int index)
+  LOOKERUPPER(lev_things, num_things, "thing")
+
 subsec_t *LookupSubsec(int index)
   LOOKERUPPER(subsecs, num_subsecs, "subsector")
   
