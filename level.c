@@ -322,6 +322,8 @@ void GetThings(void)
 
     thing->x = SINT16(raw->x);
     thing->y = SINT16(raw->y);
+    thing->z = SINT16(raw->z);
+    thing->angle = SINT16(raw->angle);
 
     thing->type = UINT16(raw->type);
     thing->options = UINT16(raw->options);

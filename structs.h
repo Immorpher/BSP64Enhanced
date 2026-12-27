@@ -171,13 +171,16 @@ raw_sector_t;
 
 typedef struct raw_thing_s
 {
-  sint16_g x, y;      // position of thing
+  sint16_g x, y, z;   // position of thing (Doom 64)
   sint16_g angle;     // angle thing faces (degrees)
   uint16_g type;      // type of thing
   uint16_g options;   // when appears, deaf, etc..
   uint16_g tid;
 }
 raw_thing_t;
+
+// Doom 64 THINGS records must always occupy 14 bytes on disk.
+typedef char raw_thing_size_must_be_14[(sizeof(raw_thing_t) == 14) ? 1 : -1];
 
 
 /* ----- The BSP tree structures ----------------------- */

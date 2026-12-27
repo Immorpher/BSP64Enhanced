@@ -212,13 +212,13 @@ linedef_t;
 
 typedef struct thing_s
 {
-  int x, y;
+  int x, y, z;
+  int angle;
   int type;
   int options;
   int tid;
 
-  // other info (angle, and hexen stuff) omitted.  We don't need to
-  // write the THING lump, only read it.
+  // THINGS is preserved verbatim; these fields are only used for reading.
 
   // Always valid (thing indices never change).
   int index;

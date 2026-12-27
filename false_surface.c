@@ -1791,7 +1791,7 @@ static glbsp_ret_e read_metadata_options(lump_t *meta) {
     lump_t *sl=FindLevelLump("SECTORS"),*ll=FindLevelLump("LINEDEFS"),*tl=FindLevelLump("THINGS");
     char *copy=NULL,*line,*next;
     unsigned char *seen_sec=NULL,*seen_line=NULL,*seen_thing=NULL;
-    int things=tl?tl->length/14:0,ns,nl,i;
+    int things=tl?tl->length/(int)sizeof(raw_thing_t):0,ns,nl,i;
     const char *error="invalid metadata directive";
     if(!sl||!ll||sl->length<0||ll->length<0||
        sl->length%sizeof(raw_sector_t)||ll->length%sizeof(raw_linedef_t)||
