@@ -39,6 +39,8 @@
 //
 //  Geometry is done with long double: Doom 64 coordinates are 16.16 fixed
 //  point, so a cross product needs up to 64 significant bits to be exact.
+//  Original vertices on a proven coarser lattice use exact double-precision
+//  blocker projections; fractional intersections retain long double.
 //
 //  Special 999 sectors ("Blind To Monsters"): they are treated like any
 //  other sector while sight is traced, then every pair involving a 999
@@ -56,6 +58,7 @@
 #include <stdarg.h>
 #include <ctype.h>
 #include <math.h>
+#include <float.h>
 #include <limits.h>
 #include <assert.h>
 
@@ -112,6 +115,7 @@ typedef struct
   int id;                 // index into solids[]
   const pt_t *start, *end;
   double loX, hiX, loY, hiY;   // exact bounds of the original endpoints
+  double x1, y1, x2, y2;      // original endpoints for exact projection
 }
 solid_t;
 
@@ -157,6 +161,12 @@ ctx_t;
 
 // ----- shared, read-only while the line pairs are tested ---------------
 
+// The projection uses only differences, products and sums. On a 1/128
+// lattice within the signed 16-bit map range, scaled differences are at
+// most 2^23 and sums of two products at most 2^47. Double therefore performs
+// those operations exactly, just as long double does. Fractional split
+// points still require the original arithmetic.
+static int exact_projection;
 static int num_solid;
 static solid_t *solids;
 
@@ -601,7 +611,8 @@ typedef struct
   num_t loY, hiY, loX, hiX;
   num_t minX, maxX, minY;
   double dloY, dhiY, dloX, dhiX;
-  int checkBlock, exactBox;
+  double x, y, dx, dy, min_x, max_x, min_y;
+  int checkBlock, exactBox, exactProjection;
 }
 sight_bounds_t;
 
@@ -636,6 +647,30 @@ static INLINE_G int OutsideSight(const solid_t *line, const sight_bounds_t *b)
   return 0;
 }
 
+// Return 1 for a complete blocker, -1 when both projected endpoints
+// lie entirely outside the opening, or 0 to retain the line. Only
+// called for original endpoints on the proven lattice.
+static INLINE_G int ExactBlock(const solid_t *line, const sight_bounds_t *b)
+{
+  double sy = b->dx * (line->y1 - b->y) - b->dy * (line->x1 - b->x);
+  if (sy >= 0 || sy <= b->min_y)
+  {
+    double ey = b->dx * (line->y2 - b->y) - b->dy * (line->x2 - b->x);
+    if ((ey <= b->min_y && sy >= 0) || (ey >= 0 && sy <= b->min_y))
+    {
+      double sx = b->dx * (line->x1 - b->x) + b->dy * (line->y1 - b->y);
+      if (sx >= b->min_x && sx <= b->max_x)
+      {
+        double ex = b->dx * (line->x2 - b->x) + b->dy * (line->y2 - b->y);
+        if (ex >= b->min_x && ex <= b->max_x) return 1;
+      }
+    }
+    else if ((ey >= 0 && sy >= 0) || (ey <= b->min_y && sy <= b->min_y))
+      return -1;
+  }
+  return 0;
+}
+
 // does 'line' block the view between src and tgt completely?  (same
 // conditions as in TrimLines)
 static int BlocksCompletely(const ctx_t *c, const solid_t *line,
@@ -645,6 +680,7 @@ static int BlocksCompletely(const ctx_t *c, const solid_t *line,
   pt_t start, end;
 
   if (OutsideSight(line, b)) return 0;
+  if (b->exactProjection) return ExactBlock(line, b) == 1;
 
   start.y = c->DX * (line->start->y - c->Y) - c->DY * (line->start->x - c->X);
 
@@ -670,10 +706,38 @@ static int BlocksCompletely(const ctx_t *c, const solid_t *line,
 }
 
 static void PrepareSight(ctx_t *c, const trans_t *src, const trans_t *tgt,
-    sight_bounds_t *b)
+    sight_bounds_t *b, int exact)
 {
   pt_t p1, p2, p3;
 
+  b->exactProjection = exact;
+  if (exact)
+  {
+    double sx = (double)src->start->x, sy = (double)src->start->y;
+    double ex = (double)src->end->x, ey = (double)src->end->y;
+    double tx = (double)tgt->start->x, ty = (double)tgt->start->y;
+    double ux = (double)tgt->end->x, uy = (double)tgt->end->y;
+    double dx = ux - sx, dy = uy - sy;
+    double p1x = dx*(ex-sx) + dy*(ey-sy);
+    double p1y = dx*(ey-sy) - dy*(ex-sx);
+    double p2x = dx*(tx-sx) + dy*(ty-sy);
+    double p2y = dx*(ty-sy) - dy*(tx-sx);
+    double p3x = dx*(ux-sx) + dy*(uy-sy);
+
+    b->x = sx; b->y = sy; b->dx = dx; b->dy = dy;
+    b->min_x = MAX(p1x, 0);
+    b->max_x = MIN(p2x, p3x); b->min_y = MIN(p1y, p2y);
+    b->minX = b->min_x; b->maxX = b->max_x; b->minY = b->min_y;
+    b->dloX = MIN(MIN(sx, ex), MIN(tx, ux));
+    b->dhiX = MAX(MAX(sx, ex), MAX(tx, ux));
+    b->dloY = MIN(MIN(sy, ey), MIN(ty, uy));
+    b->dhiY = MAX(MAX(sy, ey), MAX(ty, uy));
+    b->loX = b->dloX; b->hiX = b->dhiX;
+    b->loY = b->dloY; b->hiY = b->dhiY;
+    b->exactBox = b->dloX < b->dhiX && b->dloY < b->dhiY;
+    b->checkBlock = b->min_x <= b->max_x && (dx != 0 || dy != 0);
+    return;
+  }
   c->X  = src->start->x;
   c->Y  = src->start->y;
   c->DX = tgt->end->x - src->start->x;
@@ -741,7 +805,17 @@ static int TrimLines(ctx_t *c, const trans_t *src, const trans_t *tgt, const sig
     if (OutsideSight(line, b)) continue;
 
     // stop if a single line obstructs the view completely
-    if (checkBlock)
+    if (checkBlock && b->exactProjection)
+    {
+      int blocked = ExactBlock(line, b);
+      if (blocked > 0)
+      {
+        RememberBlocker(c, line->id);
+        return -1;
+      }
+      if (blocked < 0) continue;
+    }
+    else if (checkBlock)
     {
       pt_t start, end;
 
@@ -1177,7 +1251,7 @@ static void InitializeWorld(ctx_t *c, world_t *w, trans_t *src, trans_t *tgt)
 }
 
 // true if there is an unobstructed line between src and tgt
-static int CheckLOS(ctx_t *c, trans_t *src, trans_t *tgt)
+static int CheckLOS(ctx_t *c, trans_t *src, trans_t *tgt, int exact)
 {
   world_t w;
   sight_bounds_t bounds;
@@ -1186,7 +1260,7 @@ static int CheckLOS(ctx_t *c, trans_t *src, trans_t *tgt)
   // A cached blocker needs only the projection, not the polygon state.
   if (c->blk_count && src->end != tgt->start && src->start != tgt->end)
   {
-    PrepareSight(c, src, tgt, &bounds);
+    PrepareSight(c, src, tgt, &bounds, exact);
     prepared = 1;
     if (CachedBlocker(c, &bounds))
       return 0;
@@ -1221,7 +1295,7 @@ static int CheckLOS(ctx_t *c, trans_t *src, trans_t *tgt)
     }
 
     if (! prepared)
-      PrepareSight(c, src, tgt, &bounds);
+      PrepareSight(c, src, tgt, &bounds, exact);
 
     switch (TrimLines(c, src, tgt, &bounds, &w.solidSet))
     {
@@ -1250,12 +1324,12 @@ static int DivideRegion(ctx_t *c, trans_t *src, trans_t *tgt)
   int vis;
 
   if (det == 0)
-    return CheckLOS(c, src, tgt);
+    return CheckLOS(c, src, tgt, exact_projection);
 
   t = num / det;
 
   if (t <= 0 || t >= 1)
-    return CheckLOS(c, src, tgt);
+    return CheckLOS(c, src, tgt, exact_projection);
 
   cross.x = src->start->x + t * src->DX;
   cross.y = src->start->y + t * src->DY;
@@ -1263,12 +1337,12 @@ static int DivideRegion(ctx_t *c, trans_t *src, trans_t *tgt)
   // too close to an end point to split
   if ((cross.x == src->start->x && cross.y == src->start->y) ||
       (cross.x == src->end->x   && cross.y == src->end->y))
-    return CheckLOS(c, src, tgt);
+    return CheckLOS(c, src, tgt, exact_projection);
 
   newSrc = *src;
   newSrc.end = &cross;
 
-  vis = CheckLOS(c, &newSrc, tgt);
+  vis = CheckLOS(c, &newSrc, tgt, 0);
 
   if (! vis)
   {
@@ -1279,7 +1353,7 @@ static int DivideRegion(ctx_t *c, trans_t *src, trans_t *tgt)
     tgt->DX = -tgt->DX;
     tgt->DY = -tgt->DY;
 
-    vis = CheckLOS(c, &newSrc, tgt);
+    vis = CheckLOS(c, &newSrc, tgt, 0);
   }
 
   return vis;
@@ -1321,7 +1395,7 @@ static int TestLinePair(ctx_t *c, int ia, int ib)
   else if (adj == 0)
     vis = 0;
   else
-    vis = bisect ? DivideRegion(c, &src, &tgt) : CheckLOS(c, &src, &tgt);
+    vis = bisect ? DivideRegion(c, &src, &tgt) : CheckLOS(c, &src, &tgt, exact_projection);
 
   return vis;
 }
@@ -1913,10 +1987,19 @@ static void BuildTable(void)
 
   qsort(sorted, 2 * (size_t) nlines, sizeof(pt_sort_t), ComparePts);
 
+  exact_projection = FLT_RADIX == 2 && DBL_MANT_DIG >= 48 &&
+      sizeof(num_t) >= sizeof(double);
   for (i = 0; i < 2 * nlines; i++)
   {
     if (i == 0 || sorted[i].x != sorted[i-1].x || sorted[i].y != sorted[i-1].y)
     {
+      // Only accept bounded, exactly representable lattice coordinates.
+      // Checking before the integer conversion avoids overflow on malformed input.
+      double x = sorted[i].x, y = sorted[i].y;
+      if (exact_projection &&
+          (!(x >= -32768 && x <= 32768 && y >= -32768 && y <= 32768) ||
+           x * 128 != (int)(x * 128) || y * 128 != (int)(y * 128)))
+        exact_projection = 0;
       pts[num_pts].x = (num_t) sorted[i].x;
       pts[num_pts].y = (num_t) sorted[i].y;
       num_pts++;
@@ -1967,6 +2050,8 @@ static void BuildTable(void)
       S->id = num_solid++;
       S->start = s;
       S->end   = e;
+      S->x1 = (double)s->x; S->y1 = (double)s->y;
+      S->x2 = (double)e->x; S->y2 = (double)e->y;
       S->loX = (double)((s->x < e->x) ? s->x : e->x);
       S->hiX = (double)((s->x > e->x) ? s->x : e->x);
       S->loY = (double)((s->y < e->y) ? s->y : e->y);

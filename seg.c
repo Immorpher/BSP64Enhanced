@@ -656,79 +656,83 @@ static unsigned *frag_right = NULL;
 static int frag_cap = 0;
 static unsigned frag_stamp = 0;
 static int frag_count;
-
-static void FragMark(seg_t *c, int left, int right)
+static int frag_limit;
+typedef struct
 {
-  int i;
-
-  if (! c->sector)
-    return;
-
-  i = c->sector->index;
-
-  if (i < 0 || i >= frag_cap)
-    return;
-
-  if (left && frag_left[i] != frag_stamp)
-  {
-    frag_left[i] = frag_stamp;
-
-    if (frag_right[i] == frag_stamp)
-      frag_count++;
-  }
-
-  if (right && frag_right[i] != frag_stamp)
-  {
-    frag_right[i] = frag_stamp;
-
-    if (frag_left[i] == frag_stamp)
-      frag_count++;
-  }
+  const linedef_t *source;
+  int sector;
+  float_g sx, sy, ex, ey, dx, dy;
 }
+frag_seg_t;
+static frag_seg_t *frag_segs;
+static int frag_seg_cap, frag_seg_num;
+static superblock_t *frag_root;
 
-static void FragWorker(superblock_t *block, seg_t *part)
+static void FragCollect(superblock_t *block)
 {
   seg_t *c;
   int num;
-
   for (c=block->segs; c; c=c->next)
   {
-    float_g a, b;
-
-    // same classification as EvalPartitionWorker() / DivideOneSeg()
-    if (c->source_line == part->source_line)
-    {
-      a = b = 0;
-    }
-    else
-    {
-      a = UtilPerpDist(part, c->psx, c->psy);
-      b = UtilPerpDist(part, c->pex, c->pey);
-    }
-
-    if (fabs(a) <= DIST_EPSILON && fabs(b) <= DIST_EPSILON)
-    {
-      if (c->pdx*part->pdx + c->pdy*part->pdy < 0)
-        FragMark(c, 1, 0);
-      else
-        FragMark(c, 0, 1);
-    }
-    else if (a > -DIST_EPSILON && b > -DIST_EPSILON)
-      FragMark(c, 0, 1);
-    else if (a < DIST_EPSILON && b < DIST_EPSILON)
-      FragMark(c, 1, 0);
-    else
-      FragMark(c, 1, 1);
+    int i = c->sector ? c->sector->index : -1;
+    frag_seg_t *f;
+    if (i < 0 || i >= frag_cap) continue;
+    f = &frag_segs[frag_seg_num++];
+    f->sector = i;
+    f->source = c->source_line;
+    f->sx = c->psx; f->sy = c->psy; f->ex = c->pex; f->ey = c->pey;
+    f->dx = c->pdx; f->dy = c->pdy;
   }
+  for (num=0; num<2; num++)
+    if (block->subs[num]) FragCollect(block->subs[num]);
+}
 
-  for (num=0; num < 2; num++)
+
+static INLINE_G void FragMark(int i, int left, int right)
+{
+  if (left && frag_left[i] != frag_stamp)
   {
-    if (block->subs[num])
-      FragWorker(block->subs[num], part);
+    frag_left[i] = frag_stamp;
+    if (frag_right[i] == frag_stamp) frag_count++;
+  }
+  if (right && frag_right[i] != frag_stamp)
+  {
+    frag_right[i] = frag_stamp;
+    if (frag_left[i] == frag_stamp) frag_count++;
   }
 }
 
-static int FragCount(superblock_t *seg_list, seg_t *part)
+static void FragWorker(seg_t *part)
+{
+  int i;
+  for (i=0; i<frag_seg_num && frag_count<frag_limit; i++)
+  {
+    frag_seg_t *c = frag_segs+i;
+    float_g a, b;
+    if (c->source == part->source_line)
+      a = b = 0;
+    else
+    {
+      a = UtilPerpDist(part, c->sx, c->sy);
+      b = UtilPerpDist(part, c->ex, c->ey);
+    }
+    if (fabs(a) <= DIST_EPSILON && fabs(b) <= DIST_EPSILON)
+    {
+      if (c->dx*part->pdx + c->dy*part->pdy < 0)
+        FragMark(c->sector, 1, 0);
+      else
+        FragMark(c->sector, 0, 1);
+    }
+    else if (a > -DIST_EPSILON && b > -DIST_EPSILON)
+      FragMark(c->sector, 0, 1);
+    else if (a < DIST_EPSILON && b < DIST_EPSILON)
+      FragMark(c->sector, 1, 0);
+    else
+      FragMark(c->sector, 1, 1);
+  }
+}
+
+static int FragCount(superblock_t *seg_list, seg_t *part, int limit)
 {
   if (frag_cap < num_sectors)
   {
@@ -743,10 +747,30 @@ static int FragCount(superblock_t *seg_list, seg_t *part)
     frag_stamp = 0;
   }
 
-  frag_stamp++;
-  frag_count = 0;
+  // A partition search does not alter the seg list. Snapshot its
+  // geometry once, then scan contiguous records for each candidate.
+  if (frag_root != seg_list)
+  {
+    int count = seg_list->real_num + seg_list->mini_num;
+    if (frag_seg_cap < count)
+    {
+      frag_seg_cap = count;
+      frag_segs = UtilRealloc(frag_segs, count * sizeof(*frag_segs));
+    }
+    frag_seg_num = 0;
+    FragCollect(seg_list);
+    frag_root = seg_list;
+  }
 
-  FragWorker(seg_list, part);
+  if (++frag_stamp == 0)
+  {
+    memset(frag_left, 0, frag_cap * sizeof(unsigned));
+    memset(frag_right, 0, frag_cap * sizeof(unsigned));
+    frag_stamp = 1;
+  }
+  frag_count = 0;
+  frag_limit = limit;
+  FragWorker(part);
 
   return frag_count;
 }
@@ -819,7 +843,18 @@ static int EvalPartition(superblock_t *seg_list, seg_t *part,
 
   if (cur_cost.frag > 0)
   {
-    double t = (double) info.cost + cur_cost.frag * FragCount(seg_list, part);
+    // Fragmentation is nonnegative. Once the current cost cannot beat
+    // the incumbent, further sector tests cannot affect selection.
+    int limit;
+    double needed;
+    double t;
+    if (info.cost >= best_cost) return -1;
+    needed = ((double)best_cost - info.cost) / cur_cost.frag;
+    // Round conservatively upward: an extra fragment is harmless,
+    // while stopping even one fragment early could change the winner.
+    limit = best_cost > 2000000000 || needed >= INT_MAX-1
+      ? INT_MAX : (int)ceil(needed)+1;
+    t = (double) info.cost + cur_cost.frag * FragCount(seg_list, part, limit);
     info.cost = (t > 2000000000.0) ? 2000000000 : (int) t;
   }
 
@@ -1096,6 +1131,7 @@ seg_t *PickNode(superblock_t *seg_list, int depth, const bbox_t *bbox)
     }
   }
 
+  frag_root = NULL;
   DisplayTicker();
 
   /* -AJA- another (optional) optimisation, when building just the GL
