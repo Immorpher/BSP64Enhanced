@@ -103,10 +103,18 @@ static const cost_preset_t cost_presets[NUM_COST_PRESETS] =
 };
 
 static cost_preset_t cur_cost;
+static double miniseg_split_weight;
 
 void SetCostPreset(int index)
 {
   cur_cost = cost_presets[index];
+
+  // Real segs are exported to SEGS; minisegs only close leaf polygons.
+  // Experiment only on large ordinary maps (which normally use a
+  // single optimized preset). Keep the existing small-map trials,
+  // classic, N64 and ENHANCED partition choices intact.
+  miniseg_split_weight = (index == 1 && num_linedefs > 4000 &&
+      !cur_info->n64 && !FindLevelLump("ENHANCED")) ? 0.5 : 1.0;
 
 #ifdef BSP_TUNING
   // development aid: BSP_P="split,balance,mini,near_r,near_l,iffy,diag,factor,frag"
@@ -610,7 +618,7 @@ static int EvalPartitionWorker(superblock_t *seg_list, seg_t *part,
     if (check->linedef && check->linedef->is_precious)
       ADD_COST(cur_cost.split * factor * PRECIOUS_MULTIPLY);
     else
-      ADD_COST(cur_cost.split * factor);
+      ADD_COST(cur_cost.split * factor * (check->linedef ? 1.0 : miniseg_split_weight));
 
     // -AJA- check if the split point is very close to one end, which
     //       is quite an undesirable situation (producing really short
