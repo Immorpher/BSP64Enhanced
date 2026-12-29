@@ -155,6 +155,8 @@ typedef struct {
     const unsigned char *oldleaf;
     int oldsegs, oldsubs, oldnodes, oldsecs, oldlines, oldverts, oldleafbytes;
     int *leafpos, *membership, *anchor, *localowner, *solidback, *vertexhash, *backing, *sector_source, *density;
+    int *sorted_backing_floor, *sorted_backing_ceiling;
+    int sorted_backing_faces;
     unsigned char *visited;
     Group *groups; int ng;
     GridCap *grid_caps; /* current region's temporary plan, owned for failure cleanup */
@@ -1249,10 +1251,13 @@ static void prepare_backing(void) {
     int i,j,reduced=0;
     ctx->backing=checked((size_t)ctx->oldsecs*sizeof(int));
     ctx->density=checked((size_t)ctx->oldsecs*sizeof(int));
+    ctx->sorted_backing_floor=checked((size_t)ctx->oldsecs*sizeof(int));
+    ctx->sorted_backing_ceiling=checked((size_t)ctx->oldsecs*sizeof(int));
     for(i=0;i<ctx->oldsecs;i++){
         raw_sector_t old=AT(ctx->sec,raw_sector_t,i);
-        int requested=0;
+        int requested=0,physical_floor=0,physical_ceiling=0;
         ctx->backing[i]=-1;
+        ctx->sorted_backing_floor[i]=ctx->sorted_backing_ceiling[i]=-1;
         if(!is_receptor(i))continue;
         for(j=0;j<ctx->refs[i].n;j++){
             int d=donor_density(ctx->refs[i].ref[j].donor,&requested);
@@ -1264,9 +1269,52 @@ static void prepare_backing(void) {
         }
         if(ctx->density[i]<requested)reduced++;
         ctx->backing[i]=sector(i,old.floor_h,old.ceil_h,old.floor_index,old.ceiling_index);
-        AT(ctx->sec,raw_sector_t,i).floor_index=BLANK;
-        AT(ctx->sec,raw_sector_t,i).flag &= ~FS_LIQUID;
-        AT(ctx->sec,raw_sector_t,i).ceiling_index=BLANK;
+        /* Native backing normally renders before all donated caps. If a
+           false-flat face starts behind the real floor/ceiling, that order
+           is wrong for this receptor. Move just the affected native face
+           into the sorted cap hierarchy. Leave the other native face,
+           walls, physical cells and all normal cases in their old order.
+           Restrict this ordering to false-flat receivers without
+           volumes or No Flats, and static native sectors. Only correct faces
+           within the shared group bounds: intentional out-of-room flats
+           retain their previous rendering. Donors may move:
+           the priority reflects their starting heights, not a runtime sort. */
+        if(ctx->membership[i]>=0&&!ctx->volumes[i].n&&!EnhancedNoFlats(i)
+           &&!old.tag&&!old.special){
+            Group *g=&ctx->groups[ctx->membership[i]];
+            int floor_conflict=0,ceil_conflict=0,nearest_floor=1,nearest_ceiling=1;
+            for(j=0;j<g->no;j++){
+                int owner=g->order[j];
+                raw_sector_t cap=AT(ctx->sec,raw_sector_t,owner);
+                if(visible_texture(cap.floor_index)&&cap.floor_h>=old.floor_h)nearest_floor=0;
+                if(visible_texture(cap.ceiling_index)&&cap.ceil_h<=old.ceil_h)nearest_ceiling=0;
+                if(visible_texture(cap.floor_index)&&cap.floor_h>=g->mins&&cap.floor_h<old.floor_h)
+                    floor_conflict=1;
+                if(visible_texture(cap.ceiling_index)&&cap.ceil_h<=g->maxs&&cap.ceil_h>old.ceil_h)
+                    ceil_conflict=1;
+            }
+            if(floor_conflict&&visible_texture(old.floor_index)){
+                if(nearest_floor)physical_floor=1;
+                else ctx->sorted_backing_floor[i]=sector(i,old.floor_h,old.ceil_h,old.floor_index,BLANK);
+                AT(ctx->sec,raw_sector_t,ctx->backing[i]).floor_index=BLANK;
+                AT(ctx->sec,raw_sector_t,ctx->backing[i]).flag &= ~FS_LIQUID;
+                ctx->sorted_backing_faces++;
+            }
+            if(ceil_conflict&&visible_texture(old.ceiling_index)){
+                if(nearest_ceiling)physical_ceiling=1;
+                else ctx->sorted_backing_ceiling[i]=sector(i,old.floor_h,old.ceil_h,BLANK,old.ceiling_index);
+                AT(ctx->sec,raw_sector_t,ctx->backing[i]).ceiling_index=BLANK;
+                ctx->sorted_backing_faces++;
+            }
+        }
+        /* A closest native face can reuse the physical leaf, already
+           inside all render-only caps. Only use an independent sorted cap
+           where there is another donated face in front of it. */
+        if(!physical_floor){
+            AT(ctx->sec,raw_sector_t,i).floor_index=BLANK;
+            AT(ctx->sec,raw_sector_t,i).flag &= ~FS_LIQUID;
+        }
+        if(!physical_ceiling)AT(ctx->sec,raw_sector_t,i).ceiling_index=BLANK;
     }
     if(reduced)PrintMsg("ENHANCED: skipped unnecessary blank-face clip grid density on %d receptor sectors\n",reduced);
 }
@@ -1438,6 +1486,8 @@ static GridPlan make_grid_plan(int o,Group *g) {
     plan.max_density=is_receptor(o)?ctx->density[o]:0;
     plan.active[0]=1;
     plan.active[plan.max_density]=1;
+    if(ctx->sorted_backing_floor[o]>=0)limit++;
+    if(ctx->sorted_backing_ceiling[o]>=0)limit++;
     if(!limit)return plan;
     ctx->grid_caps=checked((size_t)limit*sizeof(*ctx->grid_caps));
     plan.caps=ctx->grid_caps;
@@ -1452,6 +1502,10 @@ static GridPlan make_grid_plan(int o,Group *g) {
         if(visible_texture(AT(ctx->sec,raw_sector_t,v.top).floor_index))
             plan.caps[plan.n++]=(GridCap){v.top,1,0};
     }
+    if(ctx->sorted_backing_floor[o]>=0)
+        plan.caps[plan.n++]=(GridCap){ctx->sorted_backing_floor[o],1,0};
+    if(ctx->sorted_backing_ceiling[o]>=0)
+        plan.caps[plan.n++]=(GridCap){ctx->sorted_backing_ceiling[o],2,0};
     /* Stable sort: preserve authored tie order for coincident faces. */
     for(i=1;i<plan.n;i++){
         GridCap cap=plan.caps[i];j=i;
@@ -1466,7 +1520,11 @@ static GridPlan make_grid_plan(int o,Group *g) {
         if(cap->rank){
             int source=ctx->sector_source[cap->owner];
             if(source<0||source>=metadata_sectors)fail("invalid cap density source");
-            d=cap->rank==1?clip_top[source]:clip_bottom[source];
+            /* Start native occluding faces ungridded. Promote only as far
+               as the preceding same-facing donated cap requires. */
+            if(cap->owner!=ctx->sorted_backing_floor[o]&&
+               cap->owner!=ctx->sorted_backing_ceiling[o])
+                d=cap->rank==1?clip_top[source]:clip_bottom[source];
             if(d<last[cap->rank])d=last[cap->rank];
             last[cap->rank]=d;
         }
@@ -2274,8 +2332,11 @@ static void compact_helper_sectors(void) {
         if(owner<0||owner>=n)fail("invalid helper subsector owner");
         role[owner]|=2;
     }
-    for(i=0;i<ctx->oldsecs;i++)
+    for(i=0;i<ctx->oldsecs;i++){
         if(ctx->backing[i]>=0)deny[ctx->backing[i]]=1;
+        if(ctx->sorted_backing_floor[i]>=0)deny[ctx->sorted_backing_floor[i]]=1;
+        if(ctx->sorted_backing_ceiling[i]>=0)deny[ctx->sorted_backing_ceiling[i]]=1;
+    }
     /* A purely generated, static component is the only place where
        merging sector identity cannot introduce a new path between
        authored sectors or change native neighbor-based actions. */
@@ -2516,6 +2577,8 @@ static void compile(lump_t *meta) {
         PrintMsg("ENHANCED: reused %d invisible helper sidedefs (%d bytes saved)\n",
             ctx->reused_helper_sides,ctx->reused_helper_sides*(int)sizeof(raw_sidedef_t));
     if(ctx->reused_borrowed_grid_segs)PrintMsg("ENHANCED: reused %d borrowed grid ownership SEGS (saved %d bytes)\n",ctx->reused_borrowed_grid_segs,ctx->reused_borrowed_grid_segs*(int)sizeof(raw_seg_t));
+    if(ctx->sorted_backing_faces)
+        PrintMsg("ENHANCED: ordered %d native backing faces by initial receptor height\n",ctx->sorted_backing_faces);
     if(ctx->paired_cap_cells)PrintMsg("ENHANCED: paired %d static two-face cap cells\n",ctx->paired_cap_cells);
     if(ctx->reused_anchor_segs)
         PrintMsg("ENHANCED: reused %d ownership SEGS (saved %d bytes)\n",
@@ -2563,7 +2626,7 @@ glbsp_ret_e FalseSurfaceBuild(void) {
     free(ctx->vert.p);free(ctx->line.p);free(ctx->side.p);free(ctx->sec.p);free(ctx->seg.p);free(ctx->ss.p);
     free(ctx->leaf.p);free(ctx->node.p);free(ctx->walls.p);free(ctx->leafpos);free(ctx->membership);
     free(ctx->slide_angles);free(ctx->physical_alias);free(ctx->anchor);free(ctx->anchor_seg);free(ctx->borrowed_grid_seg);free(ctx->paired_cap_owner);free(ctx->paired_cap_sector);free(ctx->blank_helper_side);free(ctx->compact_work);free(ctx->localowner);free(ctx->solidback);free(ctx->meta);free(ctx->reject);
-    free(ctx->visited);free(ctx->vertexhash);free(ctx->sector_source);free(ctx->backing);free(ctx->density);free(ctx->grid_caps);
+    free(ctx->visited);free(ctx->vertexhash);free(ctx->sector_source);free(ctx->backing);free(ctx->density);free(ctx->grid_caps);free(ctx->sorted_backing_floor);free(ctx->sorted_backing_ceiling);
     {int i;
         if(ctx->refs)for(i=0;i<ctx->oldsecs;i++)free(ctx->refs[i].ref);
         if(ctx->volumes)for(i=0;i<ctx->oldsecs;i++)free(ctx->volumes[i].v);

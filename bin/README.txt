@@ -1,58 +1,74 @@
-# BSP64 Enhanced 1.18
+# BSP64 Enhanced 1.19
 
-This is a multi-threaded nodebuilder for Doom 64 which has blockmap optimization, sidedef compression, and reject optimization features. It originates from Diema's DMA-BSP64 (https://github.com/darkhaven3/dma-bsp64) which adds features from ZokumBSP (https://doomwiki.org/wiki/ZokumBSP) to Kaiser's D64BSP (https://github.com/MP2E/d64bsp), which is based on glBSP (https://doomwiki.org/wiki/GlBSP), which is further based on the original BSP (https://doomwiki.org/wiki/BSP_(node_builder)).
+BSP64 Enhanced is a multithreaded nodebuilder for Doom 64 featuring blockmap compression, sidedef compression, REJECT optimization, BSP tree optimization, Nintendo 64 rendering safeguards, and support for the Doom 64 Enhanced map format.
+
+It originates from Diema's [DMA-BSP64](https://github.com/darkhaven3/dma-bsp64), which incorporates features from [ZokumBSP](https://doomwiki.org/wiki/ZokumBSP) into Kaiser's [D64BSP](https://github.com/MP2E/d64bsp), itself based on [glBSP](https://doomwiki.org/wiki/GlBSP) and ultimately the original [BSP](https://doomwiki.org/wiki/BSP_(node_builder)) nodebuilder.
+
 
 ## Installation
 
-BSP64 Enhanced is designed to work with any Doom Builder 64. Copy "BSP64Enhanced.cfg" and "BSP64Enhanced.exe" into the "Compilers\Nodebuilders" folder of your Doom Builder 64 installation. Load up Doom Builder 64 then in the "Tools" menu go to the "Nodebuilder". Here you can change your configurations to "BSP64 Enhanced". There will be two options for node building which will be described in the following section.
+BSP64 Enhanced is designed to work with Doom Builder 64 and its derivatives. Copy `BSP64Enhanced.cfg` and `BSP64Enhanced.exe` into the `Compilers\Nodebuilders` folder of your Doom Builder 64 installation. Open Doom Builder 64 and select your preferred BSP64 Enhanced configuration under Tools → Nodebuilder.
+
 
 ## Usage
 
-The `BLOCKMAP` and `SIDEDEFS` lumps are limited to 65535 bytes and 65535 side definitions respectively. BSP64 Enhanced will automatically compress these two lumps without any significant gameplay changes. This allows mappers to make larger maps (than without compression) without needing to manually edit their maps. Lines which lack tags, specials, flags which are involved with collisions, and which border sectors of identical floor and ceiling heights, will automatically excluded from the blockmap. Duplicate sidedefs which contain the same information will be merged, unless they are referenced by a linedef which has a tag, scroll flags or have switch display flags. Sidedefs whose upper, lower and middle textures are all "BLANK" or "?" (missing) are also merged when only their X and Y offsets differ, since the offsets of a texture which is not drawn cannot be seen. 
+BSP64 Enhanced automatically reduces the size of compiled map data, allowing mappers to create larger and more complex maps while minimizing changes to gameplay.
 
-`REJECT` lump is built from real line of sight between sectors. A sector pair is hidden only when no straight line can run between them without crossing a one-sided line. This can result in performance improvements when maps have many idle enemies.
-
-The `VERTEXES`, `SEGS`, `SSECTORS`, `NODES` and `LEAFS` lumps are kept as small as possible automatically as BSP tree is built with partition cost presets that avoid seg splits much more strongly than the classic glBSP cost, and that also charge every sector which a partition would cut in two (each cut sector needs at least one more subsector, node and LEAFS list). Maps with up to 4000 linedefs try four presets and keep the one giving the smallest lumps; larger maps use the best all-round preset directly, so build times stay short. Using `-c` (split cost) or `-f` (fast) skips the preset search and uses the classic cost. `-xt` does the same without changing anything else.
-
-BSP64 Enhanced adds a few extra mapping features and a second more-aggressive blockmap compression mode as described in the following sections.
+- **BLOCKMAP:** Redundant linedefs are automatically excluded based on their flags, specials, tags, and adjacent sector heights. Identical and overlapping block lists are compressed, and alternative blockmap origins are evaluated to reduce lump size and remain within the engine's signed 16-bit offset limits.
+- **SIDEDEFS:** Identical sidedefs are merged while preserving those involved in actions, texture scrolling, and switches. Unused texture offsets are also disregarded when merging fully untextured sidedefs.
+- **REJECT:** A multithreaded geometric line-of-sight algorithm identifies sector pairs that cannot see each other. Two-sided openings are conservatively treated as potentially open to accommodate moving sectors. This can improve runtime performance in maps with many idle enemies.
+- **VERTEXES, SEGS, SSECTORS, NODES and LEAFS:** Optimized BSP partition scoring minimizes unnecessary segment splits and sector subdivisions. Maps with up to 4000 linedefs evaluate four partition presets and select the one producing the smallest combined geometry lumps. Larger maps use the best all-round preset to reduce compilation time.
 
 ### Normal Mode
 
-Lines can be manually omitted from the blockmap by using the "No Blockmap" (0x10000000) flag, OR by combining the "Always show on automap" AND "Never shown on automap" linedef flags. Besides reducing the blockmap size, this can allow monsters to fall down ledges and climb up small stairs that they may not normally be able to. Or it can allow for players to walk through thin sectors or reach items from ledges.
+Linedefs can be manually omitted from the blockmap using the **No Blockmap** (`0x10000000`) flag or by combining the Always Show on Automap and Never Show on Automap flags. Besides reducing blockmap size, this allows for unconventional collision and traversal effects. Removing a linedef from the blockmap may also prevent its actions from being triggered.
 
-Lines of the same tag can be forced to merge their sidedefs, with the "Merge Sides" (0x20000000) flag. This forced merger can allow texture scrolling at faster speeds and multiple switches to be activated at once. Be careful when manually merging sidedefs across multiple sectors as sidedefs link to specific sectors.
+Linedefs of the same tag can be forced to merge their sidedefs using the **Merge Sides** (`0x20000000`) flag. This can increase texture scrolling speeds and allow multiple switches to activate together. Care should be taken when merging sidedefs across different sectors.
 
-Sectors can be removed from the `REJECT` lump with the special 999 (Blind To Monsters). Such a sector is hidden from every other sector and sees none of them, which makes monsters blind to things in or at that sector.
+The sector special 999 (**Blind to Monsters**) prevents monsters from seeing between that sector and other sectors through the REJECT table.
 
 ### Compress Edges Mode
 
-In addition to all of the features in the normal mode, the compress edges mode (use `-compedge` or `-e`) will more aggressively omit lines from the blockmap. Specifically non-special lines that border sectors that have floors within 16 units high (or lower) and the ceiling gap from the floor is at least 64 units high (or greater) will be omitted. Small steps and gaps are preserved in the blockmap for traversal and collision reasons. Consequences of this allows enemies to traverse stairs and steps more easily. There are rare cases where a player might be able to approach a wall too closely. If this is undesirable a sector can be tagged or the line definitions can be made into special lines to exclude them from blockmap compression.
+Use `-compedge` (or `-e`) to enable more aggressive blockmap compression. Eligible linedefs bordering sectors with floor height differences of 16 units or less and at least 64 units of vertical clearance are omitted. Additional safeguards preserve geometry necessary for traversing small steps and gaps.
 
-Special lines are line definitions that contain a special (actions, macros, and switch properties), have a non-zero tag, border sectors with differing tags, or use any flags which specifically block movement (one-sided, block projectiles, block monsters, and ect...). These special lines are excluded from edge compression, thus any of these properties can be added to any line (or a tag to a sector) where you may not want enemies or players being able to approach closely to.
+This mode can improve monster navigation but may occasionally allow players to approach walls more closely. Linedefs with actions, tags, switch properties, collision flags, or differing adjacent sector tags are protected from automatic edge compression.
 
 ### N64 Mode
 
-Use `-n64` (or `-n`) to check each finished subsector to see if it fits the Doom 64 coordinate range on the Nintendo 64. When a subsector exceeds that range, BSP64 Enhanced attempts an additional BSP partition through a real linedef segment that is not shown on the map and hidden from the blockmap. N64 mode also subdivides final leaves whose X or Y extent exceeds 512 map units and checks the compacted leaf polygon for convexity before accepting it.
+Use `-n64` (or `-n`) to reduce rendering artifacts caused by the Nintendo 64's texture coordinate and geometry limitations. BSP64 Enhanced checks subsectors for excessive coordinate ranges, subdivides large polygons exceeding 512 map units along either axis, and checks compacted leaf polygons for convexity.
 
-### Command-line Commands
+Additional partition geometry is hidden from the automap and excluded from the blockmap.
 
-These additional options can be added to the nodebuilder configurations of the "BSP64Enhanced.cfg" file or they can be used when running the nodebuilder from command-line.
+### Enhanced Format
 
-General Options:
-+  -q  -quiet         Quieter output, no level stats
-+  -f  -fast          Reuse original nodes to build faster
-+  -w  -warn          Show extra warning messages
-+  -xr -noreject      Don't clobber the REJECT map
-+  -e  -compedge      Compress edges by blockmap removal
-+  -n  -n64           Split subsectors to prevent N64 texture distortion
-+  -nb -noblockrem    Don't remove lines from blockmap
+Doom 64 Enhanced is an extended map format that uses an additional `ENHANCED` lump to provide advanced mapping features, including false flats, floating sectors, wall bands, and additional sector and linedef properties. BSP64 Enhanced compiles these features into native Doom 64 map data without requiring engine modifications. Generated geometry is optimized to minimize unnecessary lump sizes, while the original editable map data is preserved for subsequent editing.
 
-Advanced Options:
-+  -m  -mergevert     Merge duplicate vertices
-+  -b  -maxblock ###  Sets the BLOCKMAP truncation limit
-+  -c  -factor ###    Sets the cost assigned to SEG splits
-+  -xp -noprog        Don't show progress indicator
-+  -xu -noprune       Never prune linedefs or sidedefs
-+  -s  -skipselfref   Ignore self referencing lines
-+  -xt -notrials      Build the tree once with the classic glBSP cost
-+  -xo -noorigin      Skip the blockmap origin search
+### Command-line Options
+
+These options can be added to `BSP64Enhanced.cfg` or used when running the nodebuilder from the command line.
+
+**General Options**
+
+| Option | Description |
+|---|---|
+| `-q` `-quiet` | Quieter output without level statistics |
+| `-f` `-fast` | Faster compilation using the original node-building approach |
+| `-w` `-warn` | Show additional warning messages |
+| `-xr` `-noreject` | Preserve the existing REJECT lump |
+| `-e` `-compedge` | Enable aggressive blockmap compression |
+| `-n` `-n64` | Subdivide subsectors to prevent N64 rendering distortion |
+| `-nb` `-noblockrem` | Disable automatic blockmap line removal |
+| `-unbake` | Restore editable Enhanced maps without nodebuilding |
+
+**Advanced Options**
+
+| Option | Description |
+|---|---|
+| `-m` `-mergevert` | Merge duplicate vertices |
+| `-b` `-maxblock ###` | Set the blockmap truncation limit |
+| `-c` `-factor ###` | Set the cost assigned to SEG splits |
+| `-xp` `-noprog` | Disable the progress indicator |
+| `-xu` `-noprune` | Disable linedef and sidedef pruning |
+| `-s` `-skipselfref` | Ignore self-referencing lines |
+| `-xt` `-notrials` | Build the BSP tree once using classic partition scoring |
+| `-xo` `-noorigin` | Disable blockmap origin optimization |
