@@ -109,6 +109,7 @@ typedef REJECT_NUM num_t;
 #define BLK_RING  16
 
 typedef struct { num_t x, y; } pt_t;
+typedef struct { double lx, ly, hx, hy; int valid; } shadow_box_t;
 
 typedef struct
 {
@@ -150,6 +151,8 @@ typedef struct
   unsigned int stamp;
   int blk_ring[BLK_RING];       // solids that blocked recent line pairs
   int blk_count;
+  int *shadow_cache;           // -1 proven, 0 untested, otherwise last wall + 1
+  int shadow_source, shadow_blocker;
   unsigned char *ignore;
   solid_t **testLines;
   const pt_t **polyPoints;
@@ -172,6 +175,7 @@ static solid_t *solids;
 
 static int num_trans;
 static trans_t *transes;
+static shadow_box_t *shadow_boxes;    // bounds of each sector's see-through lines
 
 static int rej_sectors;
 
@@ -323,8 +327,11 @@ static void MarkEdge(ctx_t *c, const pt_t *p1, const pt_t *p2)
   double ymax = (y0 < y1) ? y1 : y0;
   double slope = (y1 != y0) ? (x1 - x0) / (y1 - y0) : 0.0;
 
-  int ry0 = ClampInt((int) floor(ymin * inv), 0, grid_rows - 1);
-  int ry1 = ClampInt((int) floor(ymax * inv), 0, grid_rows - 1);
+  // After clamping to zero, floor and truncation give the same cell
+  // for every representable index, including negative coordinates.
+  // Skip the repeated floor() operations without changing the grid.
+  int ry0 = ClampInt((int) (ymin * inv), 0, grid_rows - 1);
+  int ry1 = ClampInt((int) (ymax * inv), 0, grid_rows - 1);
   int ry;
 
   if (ry0 < c->loRow) c->loRow = ry0;
@@ -350,8 +357,8 @@ static void MarkEdge(ctx_t *c, const pt_t *p1, const pt_t *p2)
     xmin = ((xa < xb) ? xa : xb) - MARK_PAD;
     xmax = ((xa < xb) ? xb : xa) + MARK_PAD;
 
-    cx0 = ClampInt((int) floor(xmin * inv), 0, grid_cols - 1);
-    cx1 = ClampInt((int) floor(xmax * inv), 0, grid_cols - 1);
+    cx0 = ClampInt((int) (xmin * inv), 0, grid_cols - 1);
+    cx1 = ClampInt((int) (xmax * inv), 0, grid_cols - 1);
 
     if (cx0 < c->bound_lo[ry]) c->bound_lo[ry] = cx0;
     if (cx1 > c->bound_hi[ry]) c->bound_hi[ry] = cx1;
@@ -1263,7 +1270,10 @@ static int CheckLOS(ctx_t *c, trans_t *src, trans_t *tgt, int exact)
     PrepareSight(c, src, tgt, &bounds, exact);
     prepared = 1;
     if (CachedBlocker(c, &bounds))
+    {
+      c->shadow_blocker = c->blk_ring[0];
       return 0;
+    }
   }
 
   InitializeWorld(c, &w, src, tgt);
@@ -1300,6 +1310,7 @@ static int CheckLOS(ctx_t *c, trans_t *src, trans_t *tgt, int exact)
     switch (TrimLines(c, src, tgt, &bounds, &w.solidSet))
     {
       case -1:  // a single line completely blocks the view
+        c->shadow_blocker = c->blk_ring[0];
         return 0;
 
       case 0:   // no intervening lines left
@@ -1360,6 +1371,116 @@ static int DivideRegion(ctx_t *c, trans_t *src, trans_t *tgt)
 }
 
 
+// ----- wall shadow cache --------------------------------------------------
+//
+// If a single solid line separates a source portal from the entire box
+// of another sector's portals, every pair involving those portals must
+// be blocked. Reuse the blockers already found by the ordinary solver;
+// do not search for additional blockers or mark any sector pair hidden.
+//
+// The cache is private to a worker and lasts only for one source portal.
+// This also works for nonconvex sectors and disconnected pieces: the box
+// encloses ALL of their portals, making the proof more conservative.
+static void ShadowExtend(shadow_box_t *b, const pt_t *p)
+{
+  double x = (double) p->x, y = (double) p->y;
+  if (!b->valid)
+  {
+    b->lx = b->hx = x;
+    b->ly = b->hy = y;
+    b->valid = 1;
+  }
+  else
+  {
+    b->lx = MIN(b->lx, x); b->hx = MAX(b->hx, x);
+    b->ly = MIN(b->ly, y); b->hy = MAX(b->hy, y);
+  }
+}
+
+// The lower bound of dx*(y-oy)-dy*(x-ox) over the entire box.
+static INLINE_G double ShadowMinCross(double dx, double dy, double ox, double oy,
+                                      const shadow_box_t *b)
+{
+  return dx*((dx >= 0 ? b->ly : b->hy)-oy) -
+         dy*((dy >= 0 ? b->hx : b->lx)-ox);
+}
+
+// Prove proper intersection with the finite wall, not its infinite line.
+// First, all source and target points must be on opposite sides of it.
+// Next, the two wall endpoints must be on opposite sides of ALL sight
+// segments. Cross products are affine in each endpoint separately, so
+// checking both source endpoints and the extremal box corners suffices.
+// Strict inequalities deliberately leave endpoint touches to normal LOS.
+// Use only the exact double lattice checked when classifying the lines.
+static INLINE_G int WallShadowsPortalBox(const solid_t *w, const trans_t *t,
+                                       const shadow_box_t *b)
+{
+  double ax = (double) t->start->x, ay = (double) t->start->y;
+  double bx = (double) t->end->x,   by = (double) t->end->y;
+  double dx = w->x2 - w->x1, dy = w->y2 - w->y1;
+  double side = dx*(ay-w->y1) - dy*(ax-w->x1);
+  double sign = side > 0 ? 1.0 : -1.0;
+
+  if (!side || sign*(dx*(by-w->y1)-dy*(bx-w->x1)) <= 0 ||
+      ShadowMinCross(-sign*dx, -sign*dy, w->x1, w->y1, b) <= 0)
+    return 0;
+
+  if (ShadowMinCross(-sign*(ax-w->x1), -sign*(ay-w->y1), w->x1, w->y1, b) <= 0 ||
+      ShadowMinCross(-sign*(bx-w->x1), -sign*(by-w->y1), w->x1, w->y1, b) <= 0)
+    return 0;
+
+  return ShadowMinCross(sign*(ax-w->x2), sign*(ay-w->y2), w->x2, w->y2, b) > 0 &&
+         ShadowMinCross(sign*(bx-w->x2), sign*(by-w->y2), w->x2, w->y2, b) > 0;
+}
+
+static void BuildShadowBoxes(void)
+{
+  int i;
+
+  // Small maps rarely repay the cost. Leave unusual overlapping and
+  // finer-coordinate geometry to the original solver. ENHANCED maps
+  // use the same classified lines, including the existing No BSP filter.
+  if (!exact_projection || num_trans < 128 || num_solid < 1) return;
+  for (i = 0; i < num_linedefs; i++)
+    if (LookupLinedef(i)->overlap) return;
+
+  shadow_boxes = calloc((size_t) rej_sectors + 1, sizeof(shadow_box_t));
+  if (!shadow_boxes) FatalError("Out of memory (reject shadow)");
+
+  for (i = 0; i < num_trans; i++)
+  {
+    const trans_t *t = &transes[i];
+    ShadowExtend(&shadow_boxes[t->left_sec], t->start);
+    ShadowExtend(&shadow_boxes[t->left_sec], t->end);
+    ShadowExtend(&shadow_boxes[t->right_sec], t->start);
+    ShadowExtend(&shadow_boxes[t->right_sec], t->end);
+  }
+
+  for (i = 0; i < rej_sectors; i++)
+    if (LookupSector(i)->warned_unclosed) shadow_boxes[i].valid = 0;
+}
+
+static INLINE_G void ShadowSource(ctx_t *c, int source)
+{
+  c->shadow_source = source;
+  if (c->shadow_cache)
+    memset(c->shadow_cache, 0, (size_t) rej_sectors * sizeof(int));
+}
+
+static INLINE_G void ShadowTry(ctx_t *c, int sec)
+{
+  int *entry = &c->shadow_cache[sec];
+  int id = c->shadow_blocker;
+
+  if (*entry == -1 || *entry == id+1 || !shadow_boxes[sec].valid)
+    return;
+
+  *entry = id+1;
+  if (WallShadowsPortalBox(&solids[id], &transes[c->shadow_source], &shadow_boxes[sec]))
+    *entry = -1;
+}
+
+
 // ----- line pair tests ----------------------------------------------------
 //
 // work_lines is a deduplicated permutation of the see-through lines.
@@ -1381,10 +1502,18 @@ static int TestLinePair(ctx_t *c, int ia, int ib)
   const trans_t *tgtLine = &transes[ib];
   trans_t src, tgt;
   int vis, bisect = 0, adj;
+  const trans_t *other;
 
   if (DontBother(srcLine, tgtLine))
     return 0;
 
+  // Graph workers can pass the source portal in either argument.
+  other = ia == c->shadow_source ? tgtLine : srcLine;
+  if (c->shadow_cache && (c->shadow_cache[other->left_sec] == -1 ||
+                          c->shadow_cache[other->right_sec] == -1))
+    return 0;
+
+  c->shadow_blocker = -1;
   src = *srcLine;
   tgt = *tgtLine;
 
@@ -1397,6 +1526,11 @@ static int TestLinePair(ctx_t *c, int ia, int ib)
   else
     vis = bisect ? DivideRegion(c, &src, &tgt) : CheckLOS(c, &src, &tgt, exact_projection);
 
+  if (!vis && c->shadow_cache && c->shadow_blocker >= 0)
+  {
+    ShadowTry(c, other->left_sec);
+    ShadowTry(c, other->right_sec);
+  }
   return vis;
 }
 
@@ -1417,6 +1551,11 @@ static void ThreadInit(ctx_t *c)
 
   memset(c, 0, sizeof(*c));
 
+  if (shadow_boxes)
+  {
+    c->shadow_cache = calloc((size_t) rej_sectors + 1, sizeof(int));
+    if (!c->shadow_cache) FatalError("Out of memory (reject shadow cache)");
+  }
   c->bound_lo   = calloc(grid_rows, sizeof(int));
   c->bound_hi   = calloc(grid_rows, sizeof(int));
   c->checkLine  = calloc(num_solid + 1, sizeof(unsigned int));
@@ -1437,6 +1576,7 @@ static void ThreadInit(ctx_t *c)
 
 static void ThreadFree(ctx_t *c)
 {
+  free(c->shadow_cache);
   free(c->bound_lo);
   free(c->bound_hi);
   free(c->checkLine);
@@ -1501,6 +1641,7 @@ static void *Worker(void *arg)
     if (ii >= work_count) break;
 
     a = work_lines[ii];
+    ShadowSource(&ctx, a);
     first = work_ranges ? work_ranges[ii].first : ii;
     end = work_ranges ? work_ranges[ii].end : work_count;
 
@@ -1778,6 +1919,7 @@ static void *GraphWorker(void *arg)
     int a, j;
     if (i >= w->source_count) break;
     a = w->sources[i];
+    ShadowSource(&ctx, a);
     for (j = w->count - 1; j >= 0; j--)
     {
       int b = w->line_map[j];
@@ -2165,6 +2307,7 @@ static void BuildTable(void)
     // ---- solid line grid
 
     BuildGrid(pts, num_pts);
+    BuildShadowBoxes();
     PreTestChokepoints(order, line_map, &line_map_size, sec_lines, sec_lines_count, comp);
     free(order);
 
@@ -2211,6 +2354,8 @@ static void BuildTable(void)
     work_lines = NULL;
     free(line_map);
 
+    free(shadow_boxes);
+    shadow_boxes = NULL;
     free(cell_start);
     free(cell_items);
     cell_start = cell_items = NULL;
