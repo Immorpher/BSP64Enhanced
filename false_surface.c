@@ -134,6 +134,16 @@ typedef struct {
     int nvolumes;
     int *physical_alias; /* original line -> blank physical BSP-only helper */
     int *slide_angles; /* temporary loader-angle bookkeeping */
+    int *blank_helper_side; /* generated inert blank side per sector (+1) */
+    int reused_helper_sides;
+    void *compact_work; /* late generated-sector consolidation scratch */
+    int *anchor_seg; /* owner -> shared, non-rendering ownership SEG + 1 */
+    int reused_anchor_segs;
+    int *borrowed_grid_seg; /* old SEG index -> private non-wall ownership copy + 1 */
+    int reused_borrowed_grid_segs;
+    int *paired_cap_owner; /* top owner -> paired render sector + 1 */
+    int paired_cap_cells;
+    unsigned char *paired_cap_sector;
     int *source_to_line, *wallhead, *parent, *bandhead, *bandnext;
     int origlines, origsides, origsecs;
     const raw_linedef_t *author_lines;
@@ -602,6 +612,14 @@ static int shared_surface_sector(int donor,int f,int c,int ft,int ct,
     }
     return sector(donor,f,c,ft,ct);
 }
+/* Only generated, inert blank sides may use this pool. Sector ownership is
+ * part of the key; never merge authored sides or drawable material. */
+static int blank_helper_side(raw_sidedef_t s) {
+    int *entry=&ctx->blank_helper_side[s.sector];
+    if(*entry){ctx->reused_helper_sides++;return *entry-1;}
+    *entry=append(&ctx->side,&s)+1;
+    return *entry-1;
+}
 static int newline(int a,int b,int front,int back,raw_sidedef_t s,int noocc,WallMaterial material) {
     raw_sidedef_t t={0,0,BLANK,BLANK,NONE,0};
     raw_linedef_t l={0};s.sector=front;t.sector=back;
@@ -614,13 +632,27 @@ static int newline(int a,int b,int front,int back,raw_sidedef_t s,int noocc,Wall
     l.type=(uint8_t)(material>>32);
     l.usetype=(uint8_t)(material>>40);
     l.tag=(uint16_t)(material>>48);
-    l.sidedef1=append(&ctx->side,&s);l.sidedef2=append(&ctx->side,&t);
+    /* The generated reverse side has no visible material. Don't share
+       sides of lines with native actions, tags or render/scroll flags.
+       Keep the front unique, except for the entirely inert ownership
+       anchor (identified by its reserved endpoints and identical sides). */
+    if(!l.type&&!l.usetype&&!l.tag&&!l.renderflags) {
+        if(!material && a==ctx->anchor_v1 && b==ctx->anchor_v2 &&
+           front==back && !memcmp(&s,&t,sizeof(s)))
+            l.sidedef1=blank_helper_side(s);
+        else l.sidedef1=append(&ctx->side,&s);
+        l.sidedef2=blank_helper_side(t);
+    } else {
+        l.sidedef1=append(&ctx->side,&s);
+        l.sidedef2=append(&ctx->side,&t);
+    }
     return append(&ctx->line,&l);
 }
 static int anchor(int owner) {
     raw_sidedef_t s={0,0,BLANK,BLANK,NONE,0};
     if(ctx->anchor[owner]<0)
-        ctx->anchor[owner]=newline(ctx->anchor_v1,ctx->anchor_v2,owner,owner,s,0,0);
+        ctx->anchor[owner]=newline(ctx->anchor_v1,ctx->anchor_v2,owner,owner,s,
+            ctx->paired_cap_sector[owner],0);
     return ctx->anchor[owner];
 }
 static void addwall(int li,int side,int owner,int back,raw_sidedef_t s,int noocc,WallMaterial material) {
@@ -1194,32 +1226,49 @@ static int cap_compare(int a,int b) {
     if(aa==2)return (int)y.ceil_h-x.ceil_h;      /* high->low ceilings */
     return 0;
 }
-/* The physical cells retain the finest requested density on each receptor.
- * The render cap grid plan can terminate individual faces earlier. */
-static int donor_density(int source) {
-    return maxheight(clip_top[source],clip_bottom[source]);
+/* The physical cells retain the finest effective density on each receptor.
+ * The cap grid plan can terminate individual faces earlier. A static donor
+ * face with no visible texture has no cap to clip; its density must not
+ * force the whole receiver into a finer physical grid. Use the immutable
+ * authoring sector, not a sector whose flats have already been blanked by
+ * this bake. Preserve both original ENHANCED values for editor recovery.
+ * Keep the full requested density on tagged/special donors and donors
+ * which are themselves receivers, where native actions or more elaborate
+ * surface relationships may make the blank face meaningful. */
+static int donor_density(int source,int *requested) {
+    const raw_sector_t *s=&ctx->author_secs[source];
+    int top=clip_top[source],bottom=clip_bottom[source];
+    *requested=maxheight(*requested,maxheight(top,bottom));
+    if(!s->tag&&!s->special&&!is_receptor(source)) {
+        if(!visible_texture(s->floor_index))top=0;
+        if(!visible_texture(s->ceiling_index))bottom=0;
+    }
+    return maxheight(top,bottom);
 }
 static void prepare_backing(void) {
-    int i,j;
+    int i,j,reduced=0;
     ctx->backing=checked((size_t)ctx->oldsecs*sizeof(int));
     ctx->density=checked((size_t)ctx->oldsecs*sizeof(int));
     for(i=0;i<ctx->oldsecs;i++){
         raw_sector_t old=AT(ctx->sec,raw_sector_t,i);
+        int requested=0;
         ctx->backing[i]=-1;
         if(!is_receptor(i))continue;
         for(j=0;j<ctx->refs[i].n;j++){
-            int d=donor_density(ctx->refs[i].ref[j].donor);
+            int d=donor_density(ctx->refs[i].ref[j].donor,&requested);
             if(d>ctx->density[i])ctx->density[i]=d;
         }
         for(j=0;j<ctx->volumes[i].n;j++){
-            int d=donor_density(ctx->volumes[i].v[j].donor);
+            int d=donor_density(ctx->volumes[i].v[j].donor,&requested);
             if(d>ctx->density[i])ctx->density[i]=d;
         }
+        if(ctx->density[i]<requested)reduced++;
         ctx->backing[i]=sector(i,old.floor_h,old.ceil_h,old.floor_index,old.ceiling_index);
         AT(ctx->sec,raw_sector_t,i).floor_index=BLANK;
         AT(ctx->sec,raw_sector_t,i).flag &= ~FS_LIQUID;
         AT(ctx->sec,raw_sector_t,i).ceiling_index=BLANK;
     }
+    if(reduced)PrintMsg("ENHANCED: skipped unnecessary blank-face clip grid density on %d receptor sectors\n",reduced);
 }
 static int seg(int a,int b,int li,int flip) {
     raw_linedef_t l=AT(ctx->line,raw_linedef_t,li);
@@ -1276,8 +1325,20 @@ static int matches(Point a,Point b,raw_seg_t s) {
     da=((a.x-u.x)*dx+(a.y-u.y)*dy)/len;db=((b.x-u.x)*dx+(b.y-u.y)*dy)/len;
     return da>=-0.0002&&db<=len+0.0002&&db>da;
 }
+/* Consider only real static receiver cells with
+ * blanked native faces and their independent native backing preserved.
+ * No authoring geometry, BSP partition, wall, or animated face changes. */
+static int compact_grid_cell(int owner,int donor) {
+    const raw_sector_t *src,*baked;
+    if(donor||owner<0||owner>=ctx->oldsecs||ctx->backing[owner]<0||!ctx->density[owner])return 0;
+    src=&ctx->author_secs[owner];
+    baked=&AT(ctx->sec,raw_sector_t,owner);
+    return !src->tag&&!src->special&&!(src->flag&~0x0200u)&&
+           baked->floor_index==BLANK&&baked->ceiling_index==BLANK;
+}
 static int emit_leaf(const Poly *p,int owner,int old,int donor,int *edge) {
     raw_subsec_t src=ctx->oldss[old],out;int i,j,first=ctx->seg.n;
+    int compact=compact_grid_cell(owner,donor);
     if(p->n<3||area(p)<=0)fail("degenerate or counter-clockwise leaf");
     word(p->n);
     for(i=0;i<p->n;i++){
@@ -1302,16 +1363,32 @@ static int emit_leaf(const Poly *p,int owner,int old,int donor,int *edge) {
         word(a);word(si);
     }
     if(first==ctx->seg.n){
-        if(donor)seg(ctx->anchor_v1,ctx->anchor_v2,anchor(owner),0);
-        else {
-            raw_seg_t s=ctx->oldseg[src.first];
-            /* This interior cell has no true boundary edge. A borrowed
-               full-length wall SEG would incorrectly duplicate the original
-               occluder; use an ownership anchor instead. */
-            if(ctx->physical_alias[s.linedef]>=0)
-                seg(ctx->anchor_v1,ctx->anchor_v2,anchor(owner),0);
-            else append(&ctx->seg,&s);
+        raw_seg_t s=ctx->oldseg[src.first];
+        if(donor || ctx->physical_alias[s.linedef]>=0){
+            /* All LEAFS entries in this cell are minisegs (NIL).
+               The off-map, same-sector SEG supplies only ownership.
+               Share its singleton SSECTORS range with other cells of
+               this owner; never share a drawable or borrowed wall SEG.
+               NODES, LEAFS polygons and visit order stay unchanged. */
+            if(!ctx->anchor_seg[owner])
+                ctx->anchor_seg[owner]=seg(ctx->anchor_v1,ctx->anchor_v2,anchor(owner),0)+1;
+            else ctx->reused_anchor_segs++;
+            out.first=ctx->anchor_seg[owner]-1;out.num=1;
+            return LEAF|append(&ctx->ss,&out);
         }
+        /* Each interior cell uses the same original SEG as an ownership
+           reference, not as a wall LEAFS entry. Reuse only within this
+           independent ownership-only pool; a genuine wall SEG always
+           retains its own copy, including its mutable rendering flags.
+           The R_AddLine call sequence and source SEG data stay the same. */
+        if(compact){
+            int *slot=&ctx->borrowed_grid_seg[src.first];
+            if(!*slot)*slot=append(&ctx->seg,&s)+1;
+            else ctx->reused_borrowed_grid_segs++;
+            out.first=*slot-1;out.num=1;
+            return LEAF|append(&ctx->ss,&out);
+        }
+        append(&ctx->seg,&s);
     }
     out.first=first;out.num=ctx->seg.n-first;
     return LEAF|append(&ctx->ss,&out);
@@ -1402,7 +1479,39 @@ static GridPlan make_grid_plan(int o,Group *g) {
 static int append_grid_caps(const Poly *p,int old,int *edge,
                             const GridPlan *plan,int density,int root) {
     int i,k;
-    for(i=plan->n-1;i>=0;i--){
+    /* Experimental: the last two, and only visible, faces at one tier
+       can share a render-only leaf. Their heights never permit both
+       faces to be visible simultaneously. Keep any wall-bearing cell,
+       or multiple/different donor/dynamic layers, on the old path. */
+    int paired=0;
+    if(plan->n>=2){
+        int topi=plan->n-2,boti=plan->n-1;
+        GridCap top=plan->caps[topi],bot=plan->caps[boti];
+        int source=ctx->sector_source[top.owner];
+        raw_sector_t ts=AT(ctx->sec,raw_sector_t,top.owner);
+        raw_sector_t bs=AT(ctx->sec,raw_sector_t,bot.owner);
+        int only_pair=1;
+        for(i=0;i<topi;i++)if(plan->caps[i].rank)only_pair=0;
+        if(only_pair&&top.rank==1&&bot.rank==2&&top.density==density&&bot.density==density&&
+           density>0&&source>=0&&source<ctx->oldsecs&&source==ctx->sector_source[bot.owner]&&
+           ts.floor_h>=bs.ceil_h&&!ctx->author_secs[source].tag&&!ctx->author_secs[source].special&&
+           !(ctx->author_secs[source].flag&~0x0200u)&&!is_receptor(source)&&
+           !has_wall_edge(p,top.owner,edge)&&!has_wall_edge(p,bot.owner,edge)){
+            int owner=ctx->paired_cap_owner[top.owner]-1;
+            if(owner<0){
+                owner=sector(source,ts.floor_h,bs.ceil_h,ts.floor_index,bs.ceiling_index);
+                ctx->paired_cap_owner[top.owner]=owner+1;
+                /* Equal/inverted sector heights must not make the
+                   off-map ownership anchor behave like an occluder. */
+                ctx->paired_cap_sector[owner]=1;
+            }
+            k=emit_leaf(p,owner,old,1,edge);
+            root=node(ctx->split,0,0,256,k,root,p,p);
+            ctx->paired_cap_cells++;
+            paired=1;
+        }
+    }
+    for(i=plan->n-1-2*paired;i>=0;i--){
         GridCap cap=plan->caps[i];
         if(cap.density!=density)continue;
         if(!cap.rank&&!has_wall_edge(p,cap.owner,edge))continue;
@@ -2017,6 +2126,284 @@ static void suppress_flats(void) {
     if(pos!=bytes)fail("No Flats leaf count mismatch");
     PrintMsg("ENHANCED: suppressed flats in %d subsectors\n",count);
 }
+/* Post-bake consolidation. During tree construction these owners MUST be
+ * distinct: wall matching and the painter's ordering use their identities.
+ * Once the BSP is complete, keep every line, seg, leaf, and node, and only
+ * remap static generated sector references. Visible cap polygons remain
+ * independent; only their fully identical sector records may coalesce. */
+typedef struct {
+    raw_sector_t sector;
+    int source, role, index;
+} CompactSector;
+static int compact_sector_cmp(const void *a,const void *b) {
+    const CompactSector *x=a,*y=b;
+    int d=x->source-y->source;
+    if(!d)d=x->role-y->role;
+    if(!d)d=memcmp(&x->sector,&y->sector,sizeof(x->sector));
+    return d?d:x->index-y->index;
+}
+static int same_compact_sector(const CompactSector *x,const CompactSector *y) {
+    return x->source==y->source && x->role==y->role &&
+        !memcmp(&x->sector,&y->sector,sizeof(x->sector));
+}
+static int compact_root(int *parent,int i) {
+    while(parent[i]!=i){parent[i]=parent[parent[i]];i=parent[i];}
+    return i;
+}
+static void compact_join(int *parent,int a,int b) {
+    a=compact_root(parent,a);b=compact_root(parent,b);
+    if(a!=b){if(a<b)parent[b]=a;else parent[a]=b;}
+}
+/* Discard only duplicate inert ownership anchors after their sectors and
+ * blank sides have been consolidated. The polygons, wall SEG contents,
+ * BSP ordering and original LINEDEFS prefix must stay intact. */
+static void compact_cap_anchors(int *linemap,int *segmap,int *lineidx,int *segidx) {
+    int i,j,oldlines=ctx->line.n,oldsegs=ctx->seg.n,nlines=0,nsegs=0,pos=0;
+    for(i=0;i<oldlines;i++)if(linemap[i]!=i){
+        raw_linedef_t a=AT(ctx->line,raw_linedef_t,i);
+        raw_linedef_t b=AT(ctx->line,raw_linedef_t,linemap[i]);
+        if(i<ctx->oldlines||linemap[i]<ctx->oldlines||
+           a.start!=ctx->anchor_v1||a.end!=ctx->anchor_v2||
+           memcmp(&a,&b,sizeof(a)))
+            fail("invalid duplicate cap anchor line");
+    }
+    for(i=0;i<oldsegs;i++){
+        raw_seg_t a=AT(ctx->seg,raw_seg_t,i);
+        if(a.linedef>=oldlines)fail("invalid cap anchor SEG line");
+        if(segmap[i]!=i){
+            raw_seg_t b=AT(ctx->seg,raw_seg_t,segmap[i]);
+            if(linemap[a.linedef]!=b.linedef||
+               a.start!=ctx->anchor_v1||a.end!=ctx->anchor_v2)
+                fail("invalid duplicate cap anchor SEG");
+            a.linedef=b.linedef;
+            if(memcmp(&a,&b,sizeof(a)))fail("different cap anchor SEG");
+        }else if(linemap[a.linedef]!=a.linedef)
+            fail("removed cap anchor line has a non-anchor SEG");
+    }
+    for(i=0;i<oldlines;i++)if(linemap[i]==i)lineidx[i]=nlines++;
+    for(i=0;i<oldlines;i++)if(linemap[i]!=i)lineidx[i]=lineidx[linemap[i]];
+    for(i=0;i<oldsegs;i++)if(segmap[i]==i)segidx[i]=nsegs++;
+    for(i=0;i<oldsegs;i++)if(segmap[i]!=i)segidx[i]=segidx[segmap[i]];
+    for(i=0;i<ctx->ss.n;i++){
+        raw_subsec_t *ss=&AT(ctx->ss,raw_subsec_t,i);
+        int first=ss->first;
+        if(!ss->num||first+ss->num>oldsegs)fail("invalid cap subsector");
+        for(j=0;j<ss->num;j++){
+            if((segmap[first+j]!=first+j&&ss->num!=1)||
+               segidx[first+j]!=segidx[first]+j)
+                fail("noncontiguous cap subsector after anchor reuse");
+        }
+        ss->first=segidx[first];
+    }
+    for(i=0;i<ctx->ss.n;i++){
+        int count;
+        if(pos>=ctx->leaf.n)fail("invalid cap LEAFS count");
+        count=AT(ctx->leaf,uint16_t,pos++);
+        if(count>(ctx->leaf.n-pos)/2)fail("invalid cap LEAFS polygon");
+        for(j=0;j<count;j++){
+            uint16_t *si=&AT(ctx->leaf,uint16_t,pos+2*j+1);
+            if(*si!=NIL){
+                if(*si>=oldsegs||segmap[*si]!=*si)
+                    fail("drawable LEAFS entry would reference a removed cap anchor");
+                *si=segidx[*si];
+            }
+        }
+        pos+=2*count;
+    }
+    if(pos!=ctx->leaf.n)fail("cap LEAFS count mismatch");
+    for(i=0;i<oldlines;i++)if(linemap[i]==i)
+        AT(ctx->line,raw_linedef_t,lineidx[i])=AT(ctx->line,raw_linedef_t,i);
+    for(i=0;i<oldsegs;i++)if(segmap[i]==i){
+        raw_seg_t a=AT(ctx->seg,raw_seg_t,i);
+        a.linedef=lineidx[a.linedef];
+        AT(ctx->seg,raw_seg_t,segidx[i])=a;
+    }
+    for(i=0;i<ctx->sec.n;i++)if(ctx->anchor[i]>=0){
+        ctx->anchor[i]=lineidx[ctx->anchor[i]];
+        ctx->anchor_seg[i]=segidx[ctx->anchor_seg[i]-1]+1;
+    }
+    ctx->line.n=nlines;ctx->seg.n=nsegs;
+    PrintMsg("ENHANCED: reused %d cap anchor lines and %d ownership SEGS (%d bytes saved)\n",
+             oldlines-nlines,oldsegs-nsegs,
+             (oldlines-nlines)*(int)sizeof(raw_linedef_t)+(oldsegs-nsegs)*(int)sizeof(raw_seg_t));
+}
+static void compact_helper_sectors(void) {
+    int i,j,k,n=ctx->sec.n,nkeys=0,out,merged=0,unused=0,visible_merged=0,anchor_merged=0;
+    int *map,*role,*deny,*blocked,*newidx,*parent,*gameplay,*sidemap;
+    int *linemap,*segmap,*lineidx,*segidx;
+    CompactSector *keys;
+    size_t before_reject=((size_t)n*n+7)/8;
+    int oldside=ctx->side.n,sideout,oldline=ctx->line.n,oldseg=ctx->seg.n;
+    if(n<=ctx->oldsecs)return;
+    /* All arrays have the same lifetime; one allocation also makes
+       the existing longjmp cleanup sufficient for allocation failures. */
+    ctx->compact_work=checked((size_t)n*(sizeof(CompactSector)+7*sizeof(int))+((size_t)oldside+2*(size_t)oldline+2*(size_t)oldseg)*sizeof(int));
+    keys=ctx->compact_work;
+    map=(int *)(keys+n);role=map+n;deny=role+n;blocked=deny+n;newidx=blocked+n;
+    parent=newidx+n;gameplay=parent+n;sidemap=gameplay+n;
+    linemap=sidemap+oldside;lineidx=linemap+oldline;segmap=lineidx+oldline;segidx=segmap+oldseg;
+    for(i=0;i<n;i++)map[i]=parent[i]=i;
+    /* role bit 1 = referenced side; bit 2 = front or subsector owner.
+       Unused records, reverse-only records, and actual wall owners
+       are treated independently. Never pool across those roles. */
+    for(i=0;i<ctx->side.n;i++){
+        int owner=AT(ctx->side,raw_sidedef_t,i).sector;
+        if(owner>=n)fail("invalid helper sector reference");
+        role[owner]|=1;
+    }
+    for(i=0;i<ctx->line.n;i++){
+        raw_linedef_t l=AT(ctx->line,raw_linedef_t,i);
+        int front=sideowner(l,0),back=sideowner(l,1);
+        int protect=i<ctx->oldlines || !(l.textureflags&LINEFLAG_NO_BLOCKMAP) ||
+            l.type || l.usetype || l.tag || l.renderflags;
+        if(front>=0){role[front]|=2;if(protect)deny[front]=1;}
+        if(back>=0&&protect)deny[back]=1;
+        /* P_RecursiveSound walks native sector line lists, not BLOCKMAP.
+           Include every sidedef pair, even closed ones: future actions can
+           open them. This also protects neighbor-height and stair actions. */
+        if(front>=0&&back>=0)compact_join(parent,front,back);
+    }
+    for(i=0;i<ctx->ss.n;i++){
+        raw_subsec_t ss=AT(ctx->ss,raw_subsec_t,i);
+        raw_seg_t seg;
+        int owner;
+        if(!ss.num||ss.first+ss.num>ctx->seg.n)fail("invalid helper subsector range");
+        seg=AT(ctx->seg,raw_seg_t,ss.first);
+        if(seg.linedef>=ctx->line.n||seg.flip>1)fail("invalid helper seg");
+        owner=sideowner(AT(ctx->line,raw_linedef_t,seg.linedef),seg.flip);
+        if(owner<0||owner>=n)fail("invalid helper subsector owner");
+        role[owner]|=2;
+    }
+    for(i=0;i<ctx->oldsecs;i++)
+        if(ctx->backing[i]>=0)deny[ctx->backing[i]]=1;
+    /* A purely generated, static component is the only place where
+       merging sector identity cannot introduce a new path between
+       authored sectors or change native neighbor-based actions. */
+    for(i=0;i<n;i++){
+        raw_sector_t s=AT(ctx->sec,raw_sector_t,i);
+        if(i<ctx->oldsecs||deny[i]||s.tag||s.special||(s.flag&~0x0200u))
+            gameplay[compact_root(parent,i)]=1;
+    }
+    for(i=ctx->oldsecs;i<n;i++){
+        raw_sector_t s=AT(ctx->sec,raw_sector_t,i);
+        int source=ctx->sector_source[i];
+        int visible=visible_texture(s.floor_index)||visible_texture(s.ceiling_index);
+        /* Exact native records and source identity are still required.
+           Protect all dynamic properties and every gameplay component.
+           Do not merge unused visible records (e.g. sky initialization).
+           Anchor-bearing caps form a separate equivalence class. */
+        if(gameplay[compact_root(parent,i)]||source<0||source>=ctx->oldsecs||
+           s.tag||s.special||(s.flag&~0x0200u))
+            continue;
+        if(!role[i]){
+            if(!visible&&ctx->anchor[i]<0){map[i]=-1;unused++;}
+            continue;
+        }
+        if(ctx->anchor[i]>=0){
+            if(!visible)continue; /* previous blank-anchor safeguard */
+            role[i]|=4;
+        }
+        keys[nkeys++]=(CompactSector){s,source,role[i],i};
+    }
+    qsort(keys,nkeys,sizeof(*keys),compact_sector_cmp);
+    for(i=0;i<nkeys;i=j){
+        int rep;
+        for(j=i+1;j<nkeys&&same_compact_sector(&keys[i],&keys[j]);j++);
+        /* Preserve the last copy of a visible record, as loaders may
+           select global sky settings in sector iteration order. */
+        rep=(visible_texture(keys[i].sector.floor_index)||
+             visible_texture(keys[i].sector.ceiling_index))?keys[j-1].index:keys[i].index;
+        for(k=i;k<j;k++)map[keys[k].index]=rep;
+    }
+    /* A newly self-referencing line can behave differently on engines
+       which test sector pointer identity. Keep the entire affected
+       equivalence class separate if any line connects its members. */
+    for(i=0;i<ctx->line.n;i++){
+        raw_linedef_t l=AT(ctx->line,raw_linedef_t,i);
+        int a=sideowner(l,0),b=sideowner(l,1);
+        if(a>=0&&b>=0&&a!=b&&map[a]==map[b]&&map[a]>=0)
+            blocked[map[a]]=1;
+    }
+    for(i=ctx->oldsecs;i<n;i++)
+        if(map[i]>=0&&blocked[map[i]])map[i]=i;
+    for(i=0;i<oldline;i++)linemap[i]=i;
+    for(i=0;i<oldseg;i++)segmap[i]=i;
+    for(i=ctx->oldsecs;i<n;i++)if(map[i]>=0&&map[i]!=i){
+        raw_sector_t s=AT(ctx->sec,raw_sector_t,i);
+        int rep=map[i];
+        merged++;
+        if(visible_texture(s.floor_index)||visible_texture(s.ceiling_index))visible_merged++;
+        if(ctx->anchor[i]>=0){
+            int a=ctx->anchor[i],b=ctx->anchor[rep];
+            int sa=ctx->anchor_seg[i]-1,sb=ctx->anchor_seg[rep]-1;
+            if(a<ctx->oldlines||a>=oldline||b<ctx->oldlines||b>=oldline||
+               sa<0||sa>=oldseg||sb<0||sb>=oldseg)
+                fail("invalid cap anchor ownership");
+            linemap[a]=b;segmap[sa]=sb;anchor_merged++;
+        }
+    }
+    if(!merged&&!unused){free(ctx->compact_work);ctx->compact_work=NULL;return;}
+    /* Compact stable survivors first. Visible classes can reference the
+       last record, so resolve removed indices only after that pass. */
+    out=0;
+    for(i=0;i<n;i++)if(map[i]==i){
+        newidx[i]=out;
+        AT(ctx->sec,raw_sector_t,out)=AT(ctx->sec,raw_sector_t,i);
+        ctx->sector_source[out]=ctx->sector_source[i];
+        ctx->anchor[out]=ctx->anchor[i];
+        ctx->anchor_seg[out]=ctx->anchor_seg[i];
+        out++;
+    }
+    for(i=0;i<n;i++)if(map[i]!=i)newidx[i]=map[i]>=0?newidx[map[i]]:-1;
+    for(i=0;i<ctx->side.n;i++){
+        raw_sidedef_t *side=&AT(ctx->side,raw_sidedef_t,i);
+        int idx=newidx[side->sector];
+        if(idx<0)fail("attempted to remove referenced helper sector");
+        side->sector=idx;
+    }
+    for(i=0;i<ctx->oldsecs;i++)if(ctx->backing[i]>=0)
+        ctx->backing[i]=newidx[ctx->backing[i]];
+    ctx->sec.n=out;
+    /* Only the previously vetted invisible helper-side pool is eligible
+       for secondary reuse. Two different pooled back sides can now have
+       the same owner after the sector remap. Leave all material-bearing
+       and authored sides unique as before. */
+    memset(parent,0,(size_t)out*sizeof(int));
+    for(i=0;i<oldside;i++)sidemap[i]=i;
+    for(i=0;i<n;i++)if(ctx->blank_helper_side[i]){
+        int side=ctx->blank_helper_side[i]-1,owner=newidx[i];
+        if(owner<0||side>=oldside)fail("invalid remapped blank helper side");
+        if(!parent[owner]||side+1<parent[owner])parent[owner]=side+1;
+    }
+    for(i=0;i<n;i++)if(ctx->blank_helper_side[i]){
+        int side=ctx->blank_helper_side[i]-1,rep=parent[newidx[i]]-1;
+        if(memcmp(&AT(ctx->side,raw_sidedef_t,side),
+                  &AT(ctx->side,raw_sidedef_t,rep),sizeof(raw_sidedef_t)))
+            fail("inconsistent remapped blank helper side");
+        sidemap[side]=rep;
+    }
+    sideout=0;
+    for(i=0;i<oldside;i++){
+        if(sidemap[i]==i){
+            AT(ctx->side,raw_sidedef_t,sideout)=AT(ctx->side,raw_sidedef_t,i);
+            sidemap[i]=sideout++;
+        }else sidemap[i]=sidemap[sidemap[i]];
+    }
+    for(i=0;i<ctx->line.n;i++){
+        raw_linedef_t *l=&AT(ctx->line,raw_linedef_t,i);
+        if(l->sidedef1!=NIL)l->sidedef1=sidemap[l->sidedef1];
+        if(l->sidedef2!=NIL)l->sidedef2=sidemap[l->sidedef2];
+    }
+    ctx->side.n=sideout;
+    ctx->reused_helper_sides+=oldside-sideout;
+    if(anchor_merged)compact_cap_anchors(linemap,segmap,lineidx,segidx);
+    if(visible_merged)PrintMsg("ENHANCED: consolidated %d identical static visible cap sectors\n",visible_merged);
+    PrintMsg("ENHANCED: consolidated %d identical static helper sectors, removed %d unused "
+             "(%d SECTORS bytes, %d REJECT bytes saved)\n",merged,unused,
+             (n-out)*(int)sizeof(raw_sector_t),
+             (int)(before_reject-((size_t)out*out+7)/8));
+    free(ctx->compact_work);ctx->compact_work=NULL;
+}
 static void compile(lump_t *meta) {
     int i,pos=0,minx=32767,maxx=-32768,miny=32767,maxy=-32768,oldreject,root;
     const unsigned char *reject;
@@ -2037,6 +2424,11 @@ static void compile(lump_t *meta) {
     ctx->visited=checked(ctx->oldsecs);ctx->vertexhash=checked(65536*sizeof(int));
     ctx->localowner=checked(ctx->oldsecs*sizeof(int));ctx->solidback=checked(ctx->oldsecs*sizeof(int));
     ctx->anchor=checked(32768*sizeof(int));
+    ctx->anchor_seg=checked(32768*sizeof(int));
+    ctx->borrowed_grid_seg=checked((size_t)ctx->oldsegs*sizeof(int));
+    ctx->paired_cap_owner=checked(32768*sizeof(int));
+    ctx->paired_cap_sector=checked(32768);
+    ctx->blank_helper_side=checked(32768*sizeof(int));
     ctx->sector_source=checked(32768*sizeof(int));
     for(i=0;i<32768;i++)ctx->sector_source[i]=-1;
     for(i=0;i<ctx->oldsecs;i++)ctx->sector_source[i]=i;
@@ -2100,6 +2492,7 @@ static void compile(lump_t *meta) {
     }
     for(i=0;i<ctx->oldsecs;i++)if((ctx->membership[i]>=0||ctx->volumes[i].n)&&!ctx->visited[i])
         fail("marked sector has no source BSP leaf");
+    compact_helper_sectors();
     reject=input("REJECT",1,&oldreject);
     {size_t bits=(size_t)ctx->sec.n*ctx->sec.n;int a,b;
      ctx->reject=checked((bits+7)/8);
@@ -2119,6 +2512,14 @@ static void compile(lump_t *meta) {
     put("SEGS",&ctx->seg);put("SSECTORS",&ctx->ss);put("LEAFS",&ctx->leaf);put("NODES",&ctx->node);
     suppress_flats();
     write_recovery(meta,counts);
+    if(ctx->reused_helper_sides)
+        PrintMsg("ENHANCED: reused %d invisible helper sidedefs (%d bytes saved)\n",
+            ctx->reused_helper_sides,ctx->reused_helper_sides*(int)sizeof(raw_sidedef_t));
+    if(ctx->reused_borrowed_grid_segs)PrintMsg("ENHANCED: reused %d borrowed grid ownership SEGS (saved %d bytes)\n",ctx->reused_borrowed_grid_segs,ctx->reused_borrowed_grid_segs*(int)sizeof(raw_seg_t));
+    if(ctx->paired_cap_cells)PrintMsg("ENHANCED: paired %d static two-face cap cells\n",ctx->paired_cap_cells);
+    if(ctx->reused_anchor_segs)
+        PrintMsg("ENHANCED: reused %d ownership SEGS (saved %d bytes)\n",
+            ctx->reused_anchor_segs,ctx->reused_anchor_segs*(int)sizeof(raw_seg_t));
     PrintMsg("ENHANCED: baked %d plane groups, %d volume relationships, %d subsectors, %d segs, %d render sectors\n",
              ctx->ng,ctx->nvolumes,ctx->ss.n,ctx->seg.n,ctx->sec.n-ctx->oldsecs);
 }
@@ -2161,7 +2562,7 @@ glbsp_ret_e FalseSurfaceBuild(void) {
     if(!bad)compile(meta);
     free(ctx->vert.p);free(ctx->line.p);free(ctx->side.p);free(ctx->sec.p);free(ctx->seg.p);free(ctx->ss.p);
     free(ctx->leaf.p);free(ctx->node.p);free(ctx->walls.p);free(ctx->leafpos);free(ctx->membership);
-    free(ctx->slide_angles);free(ctx->physical_alias);free(ctx->anchor);free(ctx->localowner);free(ctx->solidback);free(ctx->meta);free(ctx->reject);
+    free(ctx->slide_angles);free(ctx->physical_alias);free(ctx->anchor);free(ctx->anchor_seg);free(ctx->borrowed_grid_seg);free(ctx->paired_cap_owner);free(ctx->paired_cap_sector);free(ctx->blank_helper_side);free(ctx->compact_work);free(ctx->localowner);free(ctx->solidback);free(ctx->meta);free(ctx->reject);
     free(ctx->visited);free(ctx->vertexhash);free(ctx->sector_source);free(ctx->backing);free(ctx->density);free(ctx->grid_caps);
     {int i;
         if(ctx->refs)for(i=0;i<ctx->oldsecs;i++)free(ctx->refs[i].ref);
