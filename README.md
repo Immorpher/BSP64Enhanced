@@ -2,7 +2,7 @@
 
 BSP64 Enhanced is a multithreaded nodebuilder for Doom 64 featuring blockmap compression, sidedef compression, REJECT optimization, BSP tree optimization, Nintendo 64 rendering safeguards, and support for the Doom 64 Enhanced map format.
 
-It originates from Diema's [DMA-BSP64](https://github.com/darkhaven3/dma-bsp64), which incorporates features from [ZokumBSP](https://doomwiki.org/wiki/ZokumBSP) into Kaiser's [D64BSP](https://github.com/MP2E/d64bsp), itself based on [glBSP](https://doomwiki.org/wiki/GlBSP) and ultimately the original [BSP](https://doomwiki.org/wiki/BSP_(node_builder)) nodebuilder.
+It originates from Diema's [DMA-BSP64](https://github.com/darkhaven3/dma-bsp64), which incorporates features from [ZokumBSP](https://doomwiki.org/wiki/ZokumBSP) into Kaiser's [D64BSP](https://github.com/MP2E/d64bsp), itself based on [glBSP](https://doomwiki.org/wiki/GlBSP) and ultimately the original [BSP](https://doomwiki.org/wiki/BSP_(node_builder)) nodebuilder. Various AI agents have been used in feature planning, code cleanup, and debugging.
 
 
 ## Installation
@@ -41,7 +41,15 @@ Additional partition geometry is hidden from the automap and excluded from the b
 
 ### Enhanced Format
 
-Doom 64 Enhanced is an extended map format that uses an additional `ENHANCED` lump to provide advanced mapping features, including false flats, floating sectors, wall bands, and additional sector and linedef properties. BSP64 Enhanced compiles these features into native Doom 64 map data without requiring engine modifications. Generated geometry is optimized to minimize unnecessary lump sizes, while the original editable map data is preserved for subsequent editing.
+Doom 64 Enhanced is an extended map format that uses an additional `ENHANCED` lump to provide advanced mapping features:
+
+- False flats for effects such as deep water, floating surfaces, and fake ceilings.
+- Floating sectors and wall bands for layered architectural detail.
+- Independent top and bottom clipping grid densities for sprite and surface sorting.
+- Invisible collision geometry using **No BSP** linedefs, and hidden sector planes using **No Flats**.
+- Additional controls for blockmap inclusion, sidedef merging, **Blind to Monsters**, and custom sector and linedef labels.
+
+BSP64 Enhanced compiles these features into native Doom 64 map data without requiring engine modifications. Generated geometry is optimized to minimize unnecessary lump sizes, while the original editable map data is preserved for subsequent editing.
 
 ### Command-line Options
 

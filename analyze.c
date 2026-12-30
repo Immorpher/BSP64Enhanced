@@ -257,7 +257,7 @@ void MergeFlaggedLineSidedefs(void)
     linedef_t *L = lev_linedefs[i];
     linedef_t *F;
 
-    if (! (L->specials[1] & LINEFLAG_COMB_SIDEDEF))
+    if (! (L->texture_flags & LINEFLAG_COMB_SIDEDEF))
       continue;
 
     F = first[L->tag & 0xFFFF];

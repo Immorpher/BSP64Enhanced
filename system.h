@@ -42,6 +42,9 @@ extern volatile nodebuildcomms_t *cur_comms;
 
 /* ----- function prototypes ---------------------------- */
 
+// Launch bounded workers for a shared queue, optionally passing worker IDs.
+void RunWorkers(void *(*worker)(void *), void *arg, int jobs, boolean_g indexed);
+
 // fatal error messages (these don't return)
 void FatalError(const char *str, ...) GCCATTR((format (printf, 1, 2)));
 void InternalError(const char *str, ...) GCCATTR((format (printf, 1, 2)));

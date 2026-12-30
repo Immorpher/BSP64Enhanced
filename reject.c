@@ -62,12 +62,6 @@
 #include <limits.h>
 #include <assert.h>
 
-#include <pthread.h>
-
-#if !defined(_WIN32)
-#include <unistd.h>
-#endif
-
 #include "reject.h"
 #include "level.h"
 #include "false_surface.h"
@@ -1588,8 +1582,6 @@ static void ThreadFree(ctx_t *c)
 
 // ----- worker threads -----------------------------------------------------
 
-#define MAX_THREADS  64
-
 typedef struct { int first, end; } work_range_t;
 
 static int *work_lines;           // source order
@@ -1598,30 +1590,6 @@ static work_range_t *work_ranges; // NULL when all lines are in one component
 static int work_count;
 static int work_next;             // next index to hand out (atomic)
 static int work_tick_step;
-
-int DefaultThreads(void)
-{
-  const char *env;
-  int n = 0;
-
-  env = getenv("BSP64_THREADS");
-  if (env) n = atoi(env);
-
-  if (n <= 0)
-  {
-#if defined(_WIN32)
-    env = getenv("NUMBER_OF_PROCESSORS");
-    if (env) n = atoi(env);
-#elif defined(_SC_NPROCESSORS_ONLN)
-    n = (int) sysconf(_SC_NPROCESSORS_ONLN);
-#endif
-  }
-
-  if (n < 1) n = 1;
-  if (n > MAX_THREADS) n = MAX_THREADS;
-
-  return n;
-}
 
 // Each worker takes the next source line and tests later lines from its
 // connected component, in descending target order.
@@ -1787,16 +1755,6 @@ static int CompareGraphSectors(const void *a, const void *b)
 // Union-find over sectors joined by see-through lines.  Sectors in
 // different components can never see each other.
 //
-static int Find(int *parent, int i)
-{
-  while (parent[i] != i)
-  {
-    parent[i] = parent[parent[i]];
-    i = parent[i];
-  }
-  return i;
-}
-
 
 // Group targets by the existing visibility components. Both endpoints of
 // each see-through line belong to the same component. All four sector
@@ -1937,16 +1895,7 @@ static void *GraphWorker(void *arg)
 
 static void RunGraphWorkers(graph_work_t *w)
 {
-  pthread_t threads[MAX_THREADS];
-  int n = DefaultThreads(), started = 0, t;
-  if (n > w->source_count) n = w->source_count;
-  for (t = 1; t < n; t++)
-  {
-    if (pthread_create(&threads[started], NULL, GraphWorker, w) != 0) break;
-    started++;
-  }
-  GraphWorker(w);
-  for (t = 0; t < started; t++) pthread_join(threads[t], NULL);
+  RunWorkers(GraphWorker, w, w->source_count, FALSE);
 }
 
 // Only use inferred occlusion for native maps without detected overlaps.
@@ -2220,8 +2169,8 @@ static void BuildTable(void)
 
   for (i = 0; i < num_trans; i++)
   {
-    int a = Find(parent, transes[i].left_sec);
-    int b = Find(parent, transes[i].right_sec);
+    int a = UtilComponentRoot(parent, transes[i].left_sec);
+    int b = UtilComponentRoot(parent, transes[i].right_sec);
 
     if (a != b) parent[a] = b;
 
@@ -2233,7 +2182,7 @@ static void BuildTable(void)
   comp = calloc(rej_sectors + 1, sizeof(int));
   if (! comp) FatalError("Out of memory (reject)");
 
-  for (i = 0; i < rej_sectors; i++) comp[i] = Find(parent, i);
+  for (i = 0; i < rej_sectors; i++) comp[i] = UtilComponentRoot(parent, i);
 
   for (i = 0; i < rej_sectors; i++)
     for (j = 0; j < i; j++)
@@ -2317,32 +2266,12 @@ static void BuildTable(void)
     PrepareWorkTargets(comp, line_map, line_map_size);
 
     {
-      pthread_t threads[MAX_THREADS];
-      int started = 0;
-      int num_threads = DefaultThreads();
-      int t;
-
       work_next = 0;
       work_count = line_map_size;
       work_lines = line_map;
       work_tick_step = progress_step;
 
-      if (num_threads > line_map_size) num_threads = line_map_size;
-      if (num_threads < 1) num_threads = 1;
-
-      // the calling thread is worker 0
-      for (t = 1; t < num_threads; t++)
-      {
-        if (pthread_create(&threads[started], NULL, Worker, (void *) (size_t) t) != 0)
-          break;
-
-        started++;
-      }
-
-      Worker((void *) (size_t) 0);
-
-      for (t = 0; t < started; t++)
-        pthread_join(threads[t], NULL);
+      RunWorkers(Worker, NULL, line_map_size, TRUE);
     }
 
     for (i = 0; i < rej_sectors; i++) free(sec_lines[i]);

@@ -30,8 +30,6 @@
 #include <assert.h>
 
 #include "blockmap.h"
-#include "reject.h"
-#include <pthread.h>
 #include "level.h"
 #include "false_surface.h"
 #include "node.h"
@@ -329,16 +327,6 @@ static int StepRegionTooSmall(step_pt_t *pts, int n, double area,
   return FALSE;
 }
 
-static int StepFind(int *parent, int i)
-{
-  while (parent[i] != i)
-  {
-    parent[i] = parent[parent[i]];
-    i = parent[i];
-  }
-  return i;
-}
-
 // work out which linedefs must stay in the blockmap (block_keep)
 static void PrepareStepSafety(void)
 {
@@ -413,7 +401,7 @@ static void PrepareStepSafety(void)
       if (a < 0 || a >= num_vertices || b < 0 || b >= num_vertices)
         continue;
 
-      parent[StepFind(parent, a)] = StepFind(parent, b);
+      parent[UtilComponentRoot(parent, a)] = UtilComponentRoot(parent, b);
     }
 
     for (j=0; j < n; j++)
@@ -421,7 +409,7 @@ static void PrepareStepSafety(void)
       linedef_t *L = LookupLinedef(sec_lines[s][j] >> 1);
       int a = L->start->index;
 
-      comp[j] = (a >= 0 && a < num_vertices) ? StepFind(parent, a) : -1;
+      comp[j] = (a >= 0 && a < num_vertices) ? UtilComponentRoot(parent, a) : -1;
     }
 
     // evaluate each outline (connected group of lines)
@@ -516,7 +504,7 @@ static int BlockLineRemoval(linedef_t *L)
   // Keep collision-only lines, even when their two sides have equal heights.
   // Explicit No Blockmap takes precedence over No BSP and -nb.
   if (EnhancedNoBsp(L->source_index))
-    return ((L->specials[1] & LINEFLAG_NO_BLOCKMAP) ||
+    return ((L->texture_flags & LINEFLAG_NO_BLOCKMAP) ||
             EnhancedNoBlockmap(L->source_index)) ? 1 : 0;
 
   if (cur_info->no_block_rem)
@@ -524,9 +512,9 @@ static int BlockLineRemoval(linedef_t *L)
 
   if((L->flags & LINEFLAG_HIDE_AUTOMAP) && (L->flags & LINEFLAG_SHOW_AUTOMAP)) return 1; //dma: if both "show" and "hide" (on automap), then skip this line.
 
-  if((L->specials[1] & LINEFLAG_NO_BLOCKMAP) || EnhancedNoBlockmap(L->source_index)) return 1; //immorpher: unused flag to hide line from blockmap
+  if((L->texture_flags & LINEFLAG_NO_BLOCKMAP) || EnhancedNoBlockmap(L->source_index)) return 1; //immorpher: unused flag to hide line from blockmap
 
-  if ((L->flags & LINEFLAG_TWO_SIDED) && (L->tag == 0) && (L->specials[2] == 0) && (L->specials[3] == 0) && !(L->flags & LINEFLAG_IMPASSABLE) && !(L->flags & LINEFLAG_BLOCK_MONSTERS) && !(L->flags & LINEFLAG_BLOCK_PROJ) && !(L->specials[1] & LINEFLAG_BLOCK_PLAYER)) //immorpher: does the line have the right properties to be considered to be automatically excluded?
+  if ((L->flags & LINEFLAG_TWO_SIDED) && (L->tag == 0) && (L->action_type == 0) && (L->use_type == 0) && !(L->flags & LINEFLAG_IMPASSABLE) && !(L->flags & LINEFLAG_BLOCK_MONSTERS) && !(L->flags & LINEFLAG_BLOCK_PROJ) && !(L->texture_flags & LINEFLAG_BLOCK_PLAYER)) //immorpher: does the line have the right properties to be considered to be automatically excluded?
   {
     sec1 = L->right->sector;
     sec2 = L->left->sector;
@@ -1952,9 +1940,8 @@ static void PrepareOriginTrials(int *representative)
 static int SearchBlockmapOrigin(int rescue)
 {
   int i, t, best, def;
-  int num_threads, started = 0;
+  int started = 0;
   int *representative;
-  pthread_t threads[64];
 
   s_rescue = rescue;
   s_num = 0;
@@ -1989,21 +1976,7 @@ static int SearchBlockmapOrigin(int rescue)
 
   DisplayTicker();
 
-  num_threads = DefaultThreads();
-  if (num_threads > 64) num_threads = 64;
-  if (num_threads > s_work_count) num_threads = s_work_count;
-
-  for (t=1; t < num_threads; t++)
-  {
-    if (pthread_create(&threads[started], NULL, SearchWorker, NULL) != 0)
-      break;
-    started++;
-  }
-
-  SearchWorker(NULL);
-
-  for (t=0; t < started; t++)
-    pthread_join(threads[t], NULL);
+  RunWorkers(SearchWorker, NULL, s_work_count, FALSE);
 
   // Representatives always precede their dependent origins. Resolve
   // chains in ascending order, independent of worker scheduling.
@@ -2088,16 +2061,6 @@ static boolean_g BoundsOverlap(const bbox_t *a, const bbox_t *b)
          a->miny <= b->maxy && a->maxy >= b->miny;
 }
 
-static int DonorBoundsRoot(int *parent, int s)
-{
-  while (parent[s]!=s)
-  {
-    parent[s]=parent[parent[s]];
-    s=parent[s];
-  }
-  return s;
-}
-
 static void TrimDonorBlockmapBounds(void)
 {
   const bbox_t empty = { SHRT_MAX, SHRT_MAX, SHRT_MIN, SHRT_MIN };
@@ -2136,22 +2099,22 @@ static void TrimDonorBlockmapBounds(void)
     int a = l->right && l->right->sector ? l->right->sector->index : -1;
     int b = l->left && l->left->sector ? l->left->sector->index : -1;
     if (a>=0 && b>=0 && !l->zero_len)
-      parent[DonorBoundsRoot(parent, a)] = DonorBoundsRoot(parent, b);
+      parent[UtilComponentRoot(parent, a)] = UtilComponentRoot(parent, b);
   }
   for (i=0; i<num_sectors; i++)
-    if (!candidate[i]) candidate[DonorBoundsRoot(parent,i)] = 0;
+    if (!candidate[i]) candidate[UtilComponentRoot(parent,i)] = 0;
 
   for (i=0; i<num_linedefs; i++)
   {
     linedef_t *l = LookupLinedef(i);
-    int a = l->right && l->right->sector ? DonorBoundsRoot(parent,l->right->sector->index) : -1;
-    int b = l->left && l->left->sector ? DonorBoundsRoot(parent,l->left->sector->index) : -1;
+    int a = l->right && l->right->sector ? UtilComponentRoot(parent,l->right->sector->index) : -1;
+    int b = l->left && l->left->sector ? UtilComponentRoot(parent,l->left->sector->index) : -1;
     if (l->zero_len) continue;
 
     /* A line still in the BLOCKMAP disqualifies the entire group.
        Native or enhanced No Blockmap is acceptable, but it must be
        an explicit exclusion. */
-    if (!(l->specials[1] & LINEFLAG_NO_BLOCKMAP) &&
+    if (!(l->texture_flags & LINEFLAG_NO_BLOCKMAP) &&
         !EnhancedNoBlockmap(l->source_index))
     {
       if (a>=0) candidate[a]=0;
@@ -2166,8 +2129,8 @@ static void TrimDonorBlockmapBounds(void)
   for (i=0; i<num_linedefs; i++)
   {
     linedef_t *l = LookupLinedef(i);
-    int a = l->right && l->right->sector ? DonorBoundsRoot(parent,l->right->sector->index) : -1;
-    int b = l->left && l->left->sector ? DonorBoundsRoot(parent,l->left->sector->index) : -1;
+    int a = l->right && l->right->sector ? UtilComponentRoot(parent,l->right->sector->index) : -1;
+    int b = l->left && l->left->sector ? UtilComponentRoot(parent,l->left->sector->index) : -1;
     if (l->zero_len) continue;
     if ((a<0 || !candidate[a]) && (b<0 || !candidate[b]))
       BoundsAddLine(&keep, l);

@@ -134,31 +134,31 @@ wall_tip_t *NewWallTip(void)
 }
 
 
-void FreeVertices(void)
+static void FreeVertices(void)
   FREEMASON(vertex_t, lev_vertices, num_vertices)
 
-void FreeLinedefs(void)
+static void FreeLinedefs(void)
   FREEMASON(linedef_t, lev_linedefs, num_linedefs)
 
-void FreeSidedefs(void)
+static void FreeSidedefs(void)
   FREEMASON(sidedef_t, lev_sidedefs, num_sidedefs)
 
-void FreeSectors(void)
+static void FreeSectors(void)
   FREEMASON(sector_t, lev_sectors, num_sectors)
 
-void FreeThings(void)
+static void FreeThings(void)
   FREEMASON(thing_t, lev_things, num_things)
 
-void FreeSegs(void)
+static void FreeSegs(void)
   FREEMASON(seg_t, segs, num_segs)
 
-void FreeSubsecs(void)
+static void FreeSubsecs(void)
   FREEMASON(subsec_t, subsecs, num_subsecs)
 
-void FreeNodes(void)
+static void FreeNodes(void)
   FREEMASON(node_t, nodes, num_nodes)
 
-void FreeWallTips(void)
+static void FreeWallTips(void)
   FREEMASON(wall_tip_t, wall_tips, num_wall_tips)
 
 
@@ -197,7 +197,7 @@ subsec_t *LookupSubsec(int index)
 //
 // GetVertices
 //
-void GetVertices(void)
+static void GetVertices(void)
 {
   int i, count=-1;
   raw_vertex_t *raw;
@@ -235,7 +235,7 @@ void GetVertices(void)
 //
 // GetSectors
 //
-void GetSectors(void)
+static void GetSectors(void)
 {
   int i, count=-1;
   raw_sector_t *raw;
@@ -262,9 +262,6 @@ void GetSectors(void)
     sector->floor_h = SINT16(raw->floor_h);
     sector->ceil_h  = SINT16(raw->ceil_h);
 
-//    memcpy(sector->floor_tex, raw->floor_tex, sizeof(sector->floor_tex));
- //   memcpy(sector->ceil_tex,  raw->ceil_tex,  sizeof(sector->ceil_tex));
-
 	sector->floor_index = UINT16(raw->floor_index);
 	sector->ceil_index = UINT16(raw->ceiling_index);
 
@@ -274,7 +271,6 @@ void GetSectors(void)
 	sector->colors[3] = UINT16(raw->clr_upper);
 	sector->colors[4] = UINT16(raw->clr_lower);
 
-    //sector->light = UINT16(raw->light);
     sector->special = UINT16(raw->special);
     sector->tag = UINT16(raw->tag);
 	sector->flag = UINT16(raw->flag);
@@ -286,15 +282,13 @@ void GetSectors(void)
     sector->index = i;
 
     sector->warned_facing = -1;
-
-    /* Note: rej_* fields are handled completely in reject.c */
   }
 }
 
 //
 // GetThings
 //
-void GetThings(void)
+static void GetThings(void)
 {
   int i, count=-1;
   raw_thing_t *raw;
@@ -325,21 +319,13 @@ void GetThings(void)
 
     thing->x = SINT16(raw->x);
     thing->y = SINT16(raw->y);
-    thing->z = SINT16(raw->z);
-    thing->angle = SINT16(raw->angle);
-
-    thing->type = UINT16(raw->type);
-    thing->options = UINT16(raw->options);
-	thing->tid = UINT16(raw->tid);
-
-    thing->index = i;
   }
 }
 
 //
 // GetSidedefs
 //
-void GetSidedefs(void)
+static void GetSidedefs(void)
 {
   int i, count=-1;
   raw_sidedef_t *raw;
@@ -372,10 +358,6 @@ void GetSidedefs(void)
     side->x_offset = SINT16(raw->x_offset);
     side->y_offset = SINT16(raw->y_offset);
 
-    //memcpy(side->upper_tex, raw->upper_tex, sizeof(side->upper_tex));
-    //memcpy(side->lower_tex, raw->lower_tex, sizeof(side->lower_tex));
-    //memcpy(side->mid_tex,   raw->mid_tex,   sizeof(side->mid_tex));
-
 	side->upper_index = UINT16(raw->upper_index);
 	side->lower_index = UINT16(raw->lower_index);
 	side->mid_index = UINT16(raw->mid_index);
@@ -388,12 +370,11 @@ void GetSidedefs(void)
 // immorpher: the engine swaps the texture of a sidedef when a line that has a
 // special (an action type, or a macro) and the switch texture flags is used.
 // Such a sidedef must stay unique, otherwise every line that was merged into
-// it would change texture as well.  (Note that line->type is not set for Doom 64
-// lines, which meant that on_special never got set before.)
+// it would change texture as well.
 static int LineChangesSidedefTexture(const linedef_t *line)
 {
-  int has_special = (line->specials[2] != 0) ||
-      (line->specials[3] & 0x01);  // action type, or macro flag
+  int has_special = (line->action_type != 0) ||
+      (line->use_type & 0x01);  // action type, or macro flag
 
   return has_special &&
       (line->flags & (LINEFLAG_DECAL_UPPER | LINEFLAG_DECAL_LOWER));
@@ -406,7 +387,7 @@ static int LineChangesSidedefTexture(const linedef_t *line)
 // never merged when any of the lines are scrollers/switches/tagged lines.
 static void SetSidedefMergeInfo(sidedef_t *side, const linedef_t *line)
 {
-  if ((line->specials[1] & LINEFLAG_COMB_SIDEDEF) || EnhancedMergeSides(line->source_index))
+  if ((line->texture_flags & LINEFLAG_COMB_SIDEDEF) || EnhancedMergeSides(line->source_index))
   {
     // immorpher: force the merger of sidedefs if flagged
     if (side->merge_side != 1)
@@ -416,7 +397,10 @@ static void SetSidedefMergeInfo(sidedef_t *side, const linedef_t *line)
     }
   }
   else if (side->merge_side == 0 &&
-      (line->tag != 0 || line->specials[0] & LINEFLAG_SCROLL_LEFT || line->specials[0] & LINEFLAG_SCROLL_RIGHT || line->specials[0] & LINEFLAG_SCROLL_UP || line->specials[0] & LINEFLAG_SCROLL_DOWN || line->flags & LINEFLAG_DISPLAY_UPPER || line->specials[0] & LINEFLAG_DISPLAY_LOWER))
+      (line->tag != 0 ||
+       (line->render_flags & (LINEFLAG_SCROLL_LEFT | LINEFLAG_SCROLL_RIGHT |
+                             LINEFLAG_SCROLL_UP | LINEFLAG_SCROLL_DOWN | LINEFLAG_DISPLAY_LOWER)) ||
+       (line->flags & LINEFLAG_DISPLAY_UPPER)))
   {
     // immorpher: do not merge scrollers/switches/tagged lines
     side->merge_side = 2;
@@ -437,7 +421,7 @@ static INLINE_G sidedef_t *SafeLookupSidedef(uint16_g num)
 //
 // GetLinedefs
 //
-void GetLinedefs(void)
+static void GetLinedefs(void)
 {
   int i, count=-1;
   raw_linedef_t *raw;
@@ -478,12 +462,11 @@ void GetLinedefs(void)
         (fabs(start->y - end->y) < DIST_EPSILON);
 
     line->flags = UINT16(raw->flags);
-	line->specials[0] = UINT8(raw->renderflags);
-	line->specials[1] = UINT8(raw->textureflags);
-	line->specials[2] = UINT8(raw->type);
-	line->specials[3] = UINT8(raw->usetype);
+	line->render_flags = UINT8(raw->renderflags);
+	line->texture_flags = UINT8(raw->textureflags);
+	line->action_type = UINT8(raw->type);
+	line->use_type = UINT8(raw->usetype);
 
-    //line->type = UINT16(raw->type);
     line->tag  = UINT16(raw->tag);
 
     line->two_sided = (line->flags & LINEFLAG_TWO_SIDED) ? TRUE : FALSE;
@@ -613,7 +596,7 @@ static unsigned VertexOutputSlot(lump_t *lump, const raw_vertex_t *raw,
   return h;
 }
 
-void PutVertices(void)
+static void PutVertices(void)
 {
   int count, i, reused = 0;
   lump_t *lump;
@@ -703,7 +686,7 @@ void PutVertices(void)
     MarkSoftFailure(LIMIT_VERTEXES);
 }
 
-void PutLeafs(void)
+static void PutLeafs(void)
 {
 	lump_t *lump;
 	int i = 0;
@@ -747,7 +730,7 @@ void PutLeafs(void)
 	}
 }
 
-void PutSectors(void)
+static void PutSectors(void)
 {
   int i;
   lump_t *lump = CreateLevelLump("SECTORS");
@@ -771,11 +754,9 @@ void PutSectors(void)
 	raw.clr_upper = UINT16(sector->colors[3]);
 	raw.clr_lower = UINT16(sector->colors[4]);
 
-    //sector->light = UINT16(raw->light);
     raw.special = UINT16(sector->special);
     raw.tag = UINT16(sector->tag);
 	raw.flag = UINT16(sector->flag);
-
 
     AppendLevelLump(lump, &raw, sizeof(raw));
   }
@@ -786,7 +767,7 @@ void PutSectors(void)
     MarkSoftFailure(LIMIT_SECTORS);
 }
 
-void PutSidedefs(void)
+static void PutSidedefs(void)
 {
   int i;
   lump_t *lump = CreateLevelLump("SIDEDEFS");
@@ -804,10 +785,6 @@ void PutSidedefs(void)
     raw.x_offset = SINT16(side->x_offset);
     raw.y_offset = SINT16(side->y_offset);
 
-//    memcpy(raw.upper_tex, side->upper_tex, sizeof(raw.upper_tex));
- //   memcpy(raw.lower_tex, side->lower_tex, sizeof(raw.lower_tex));
- //   memcpy(raw.mid_tex,   side->mid_tex,   sizeof(raw.mid_tex));
-
 	raw.upper_index = UINT16(side->upper_index);
 	raw.lower_index = UINT16(side->lower_index);
 	raw.mid_index = UINT16(side->mid_index);
@@ -821,7 +798,7 @@ void PutSidedefs(void)
     MarkSoftFailure(LIMIT_SIDEDEFS);
 }
 
-void PutLinedefs(void)
+static void PutLinedefs(void)
 {
   int i;
   lump_t *lump = CreateLevelLump("LINEDEFS");
@@ -838,12 +815,11 @@ void PutLinedefs(void)
 
     raw.flags = UINT16(line->flags);
 
-	raw.renderflags = UINT8(line->specials[0]);
-	raw.textureflags = UINT8(line->specials[1]);
-	raw.type = UINT8(line->specials[2]);
-	raw.usetype = UINT8(line->specials[3]);
+	raw.renderflags = UINT8(line->render_flags);
+	raw.textureflags = UINT8(line->texture_flags);
+	raw.type = UINT8(line->action_type);
+	raw.usetype = UINT8(line->use_type);
 
-    //raw.type  = UINT16(line->type);
     raw.tag   = UINT16(line->tag);
 
     raw.sidedef1 = line->right ? UINT16(line->right->index) : 0xFFFF;
@@ -866,7 +842,7 @@ static INLINE_G uint16_g VertexIndex16Bit(const vertex_t *v)
   return (uint16_g) v->index;
 }
 
-void PutSegs(void)
+static void PutSegs(void)
 {
   int i, count;
   lump_t *lump = CreateLevelLump("SEGS");
@@ -937,7 +913,7 @@ void PutSegs(void)
     MarkSoftFailure(LIMIT_SEGS);
 }
 
-void PutSubsecs(void)
+static void PutSubsecs(void)
 {
   int i;
   lump_t *lump;
@@ -1019,7 +995,7 @@ static void PutOneNode(node_t *node, lump_t *lump)
 # endif
 }
 
-void PutNodes(char *name, node_t *root)
+static void PutNodes(char *name, node_t *root)
 {
   lump_t *lump;
 

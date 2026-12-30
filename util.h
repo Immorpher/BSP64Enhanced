@@ -39,6 +39,17 @@
 #define I_ROUND(x)  ((int) round(x))
 #endif
 
+// Find a component representative, shortening the path as we go.
+static inline int UtilComponentRoot(int *parent, int i)
+{
+  while (parent[i] != i)
+  {
+    parent[i] = parent[parent[i]];
+    i = parent[i];
+  }
+  return i;
+}
+
 /* ----- function prototypes ---------------------------- */
 
 // allocate and clear some memory.  guaranteed not to fail.

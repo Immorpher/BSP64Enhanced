@@ -1438,7 +1438,7 @@ static void MakeHelperLine(seg_t *seg, seg_t *buddy)
   line->two_sided = TRUE;
   line->self_ref = TRUE;
   line->flags = LINEFLAG_TWO_SIDED | LINEFLAG_HIDE_AUTOMAP;
-  line->specials[1] = LINEFLAG_NO_BLOCKMAP;
+  line->texture_flags = LINEFLAG_NO_BLOCKMAP;
 
   seg->linedef = line;
   seg->side = 0;

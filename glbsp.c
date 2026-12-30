@@ -265,8 +265,6 @@ glbsp_ret_e GlbspParseArgs(nodebuildinfo_t *info,
 
     // to err is human...
     HANDLE_BOOLEAN("noprogress",  no_progress)
-    HANDLE_BOOLEAN("compedge",    comp_edge)
-    HANDLE_BOOLEAN("noblockrem",  no_block_rem)
 
     // ignore these options for backwards compatibility
     if (UtilStrCaseCmp(opt_str, "fresh") == 0 ||

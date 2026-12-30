@@ -1216,7 +1216,7 @@ void MarkHardFailure(int hard)
 //
 // ReportOneOverflow(
 //
-void ReportOneOverflow(const lump_t *lump, int limit, boolean_g hard)
+static void ReportOneOverflow(const lump_t *lump, int limit, boolean_g hard)
 {
   const char *msg = hard ? "overflowed the absolute limit" :
     "overflowed the original limit";
@@ -1245,7 +1245,7 @@ void ReportOneOverflow(const lump_t *lump, int limit, boolean_g hard)
 
 // ReportOverflows
 //
-void ReportOverflows(boolean_g hard)
+static void ReportOverflows(boolean_g hard)
 {
   lump_t *cur;
 

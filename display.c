@@ -176,7 +176,7 @@ boolean_g TextDisplayOpen(displaytype_e type)
 //
 void TextDisplaySetTitle(const char *str)
 {
-  /* does nothing */
+  (void) str;
 }
 
 //
@@ -184,7 +184,8 @@ void TextDisplaySetTitle(const char *str)
 //
 void TextDisplaySetBarText(int barnum, const char *str)
 {
-  /* does nothing */
+  (void) barnum;
+  (void) str;
 }
 
 //

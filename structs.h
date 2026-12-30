@@ -41,7 +41,7 @@
 #define LINEFLAG_DECAL_UPPER	0x2000
 #define LINEFLAG_DECAL_LOWER	0x4000
 #define LINEFLAG_DISPLAY_UPPER	0x8000
-// Next 8 bit flags in renderflags/specials[0]
+// Next 8 bit flags in renderflags
 #define LINEFLAG_DISPLAY_LOWER	0x1
 #define LINEFLAG_SCROLL_LEFT	0x2
 #define LINEFLAG_SCROLL_RIGHT	0x4
@@ -50,7 +50,7 @@
 #define LINEFLAG_PEG_UP_COLOR	0x20
 #define LINEFLAG_PEG_LOW_COLOR	0x40
 #define LINEFLAG_COLOR_BLENDING	0x80
-// Last 8 bit flags in textureflags/specials[1]
+// Last 8 bit flags in textureflags
 #define LINEFLAG_TRIGGER_FRONT	0x1
 #define LINEFLAG_HIDE_SPECIAL	0x2
 #define LINEFLAG_FLIP_UP_COLOR	0x4
@@ -104,12 +104,6 @@ typedef struct raw_vertex_s
 }
 raw_vertex_t;
 
-typedef struct raw_v2_vertex_s
-{
-  sint32_g x, y;
-}
-raw_v2_vertex_t;
-
 
 typedef struct raw_linedef_s
 {
@@ -131,9 +125,6 @@ typedef struct raw_sidedef_s
   sint16_g x_offset;  // X offset for texture
   sint16_g y_offset;  // Y offset for texture
 
-  //char upper_tex[8];  // texture name for the part above
-  //char lower_tex[8];  // texture name for the part below
-  //char mid_tex[8];    // texture name for the regular part
 
   uint16_g upper_index;
   uint16_g lower_index;
@@ -149,8 +140,6 @@ typedef struct raw_sector_s
   sint16_g floor_h;   // floor height
   sint16_g ceil_h;    // ceiling height
 
-  //char floor_tex[8];  // floor texture
-  //char ceil_tex[8];   // ceiling texture
 
   uint16_g floor_index;
   uint16_g ceiling_index;
@@ -161,7 +150,6 @@ typedef struct raw_sector_s
   uint16_g clr_upper;
   uint16_g clr_lower;
 
-  //uint16_g light;     // light level (0-255)
   uint16_g special;   // special behaviour (0 = normal, 9 = secret, ...)
   uint16_g tag;       // sector activated by a linedef with same tag
   uint16_g flag;
@@ -197,17 +185,6 @@ typedef struct raw_seg_s
 raw_seg_t;
 
 
-typedef struct raw_gl_seg_s
-{
-  uint16_g start;      // from this vertex...
-  uint16_g end;        // ... to this vertex
-  uint16_g linedef;    // linedef that this seg goes along, or -1
-  uint16_g side;       // 0 if on right of linedef, 1 if on left
-  uint16_g partner;    // partner seg number, or -1
-}
-raw_gl_seg_t;
-
-
 typedef struct raw_bbox_s
 {
   sint16_g maxy, miny;
@@ -233,5 +210,18 @@ typedef struct raw_subsec_s
 }
 raw_subsec_t;
 
+
+// Verify the native Doom 64 binary layout at compile time.
+typedef char raw_wad_header_size_must_be_12[(sizeof(raw_wad_header_t) == 12) ? 1 : -1];
+typedef char raw_wad_entry_size_must_be_16[(sizeof(raw_wad_entry_t) == 16) ? 1 : -1];
+typedef char raw_blockmap_header_size_must_be_8[(sizeof(raw_blockmap_header_t) == 8) ? 1 : -1];
+typedef char raw_vertex_size_must_be_8[(sizeof(raw_vertex_t) == 8) ? 1 : -1];
+typedef char raw_linedef_size_must_be_16[(sizeof(raw_linedef_t) == 16) ? 1 : -1];
+typedef char raw_sidedef_size_must_be_12[(sizeof(raw_sidedef_t) == 12) ? 1 : -1];
+typedef char raw_sector_size_must_be_24[(sizeof(raw_sector_t) == 24) ? 1 : -1];
+typedef char raw_seg_size_must_be_12[(sizeof(raw_seg_t) == 12) ? 1 : -1];
+typedef char raw_bbox_size_must_be_8[(sizeof(raw_bbox_t) == 8) ? 1 : -1];
+typedef char raw_node_size_must_be_28[(sizeof(raw_node_t) == 28) ? 1 : -1];
+typedef char raw_subsec_size_must_be_4[(sizeof(raw_subsec_t) == 4) ? 1 : -1];
 
 #endif /* __GLBSP_STRUCTS_H__ */

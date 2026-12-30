@@ -98,12 +98,7 @@ typedef struct sector_s
   // heights
   int floor_h, ceil_h;
 
-  // textures
-  char floor_tex[8];
-  char ceil_tex[8];
-
   // attributes
-  int light;
   int special;
   int tag;
 
@@ -112,16 +107,6 @@ typedef struct sector_s
   int colors[5];
   int ceil_index;
   int floor_index;
-
-  // used when building REJECT table.  Each set of sectors that are
-  // isolated from other sectors will have a different group number.
-  // Thus: on every 2-sided linedef, the sectors on both sides will be
-  // in the same group.  The rej_next, rej_prev fields are a link in a
-  // RING, containing all sectors of the same group.
-  int rej_group;
-
-  struct sector_s *rej_next;
-  struct sector_s *rej_prev;
 
   // suppress superfluous mini warnings
   int warned_facing;
@@ -137,11 +122,6 @@ typedef struct sidedef_s
 
   // offset values
   int x_offset, y_offset;
-
-  // texture names
-  char upper_tex[8];
-  char lower_tex[8];
-  char mid_tex[8];
 
   // d64 stuff
   int upper_index;
@@ -172,9 +152,6 @@ sidedef_t;
 
 typedef struct linedef_s
 {
-  // link for list
-  struct linedef_s *next;
-
   vertex_t *start;    // from this vertex...
   vertex_t *end;      // ... to this vertex
 
@@ -194,11 +171,10 @@ typedef struct linedef_s
   char self_ref;
 
   int flags;
-  int type;
   int tag;
 
   // Doom 64 line flags / action info
-  int specials[5];
+  int render_flags, texture_flags, action_type, use_type;
   
   // normally NULL, except when this linedef directly overlaps an earlier
   // one (a rarely-used trick to create higher mid-masked textures).
@@ -215,16 +191,9 @@ linedef_t;
 
 typedef struct thing_s
 {
-  int x, y, z;
-  int angle;
-  int type;
-  int options;
-  int tid;
-
-  // THINGS is preserved verbatim; these fields are only used for reading.
-
-  // Always valid (thing indices never change).
-  int index;
+  // Only the coordinates are needed for donor BLOCKMAP bounds.
+  // The full 14-byte THINGS records are preserved verbatim.
+  int x, y;
 }
 thing_t;
 

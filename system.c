@@ -28,6 +28,10 @@
 #include <math.h>
 #include <limits.h>
 #include <assert.h>
+#include <pthread.h>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 
 #define DEBUG_ENABLED   0
@@ -322,3 +326,50 @@ uint32_g Endian_U32(uint32_g x)
     return x;
 }
 
+
+#define MAX_THREADS 64
+
+static int DefaultThreads(void)
+{
+  const char *env;
+  int n = 0;
+
+  env = getenv("BSP64_THREADS");
+  if (env) n = atoi(env);
+
+  if (n <= 0)
+  {
+#if defined(_WIN32)
+    env = getenv("NUMBER_OF_PROCESSORS");
+    if (env) n = atoi(env);
+#elif defined(_SC_NPROCESSORS_ONLN)
+    n = (int) sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+  }
+
+  if (n < 1) n = 1;
+  if (n > MAX_THREADS) n = MAX_THREADS;
+
+  return n;
+}
+
+// The calling thread is worker zero. If thread creation fails, existing
+// workers still drain the shared queue.
+void RunWorkers(void *(*worker)(void *), void *arg, int jobs, boolean_g indexed)
+{
+  pthread_t threads[MAX_THREADS];
+  int t, started = 0, count = DefaultThreads();
+
+  if (count > jobs) count = jobs;
+  for (t = 1; t < count; t++)
+  {
+    if (pthread_create(&threads[started], NULL, worker,
+                       indexed ? (void *)(size_t)t : arg) != 0)
+      break;
+    started++;
+  }
+
+  worker(indexed ? (void *)(size_t)0 : arg);
+  for (t = 0; t < started; t++)
+    pthread_join(threads[t], NULL);
+}

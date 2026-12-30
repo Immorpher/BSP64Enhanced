@@ -4,6 +4,7 @@
  * branch points to the real leaf. Original BLOCKMAP is never rebuilt here.
  */
 #include "system.h"
+#include "util.h"
 #include "structs.h"
 #include "wad.h"
 #include "level.h"
@@ -318,7 +319,7 @@ static int tokenize(char *s,char **out,int max) {
     while(*s){
         while(isspace((unsigned char)*s))s++;
         if(!*s)break;
-        if(n==max)fail("too many FS2 directive fields");
+        if(n==max)return -1;
         out[n++]=s;
         while(*s&&!isspace((unsigned char)*s))s++;
         if(*s)*s++=0;
@@ -341,18 +342,18 @@ static int has_volume(int sector,int donor) {
 static int is_receptor(int sector) {
     return ctx->refs[sector].n||ctx->volumes[sector].n;
 }
-static void parse_fs2(lump_t *l) {
+static void parse_fs2(lump_t *meta) {
     char *line,*next,*comment,*w[5];
     int header=0,n,i,j,a,b,which,rc;
-    if(l->length<=0||!l->data)fail("empty metadata");
+    if(meta->length<=0||!meta->data)fail("empty metadata");
     init_fs2();
-    ctx->meta=checked((size_t)l->length+1);
-    memcpy(ctx->meta,l->data,l->length);
-    if(memchr(ctx->meta,0,l->length))fail("embedded NUL in metadata");
+    ctx->meta=checked((size_t)meta->length+1);
+    memcpy(ctx->meta,meta->data,meta->length);
+    if(memchr(ctx->meta,0,meta->length))fail("embedded NUL in metadata");
     for(line=ctx->meta;line;line=next){
         next=strchr(line,'\n');if(next)*next++=0;
         comment=strchr(line,'#');if(comment)*comment=0;
-        n=tokenize(line,w,5);if(!n)continue;
+        n=tokenize(line,w,5);if(n<0)fail("too many FS2 directive fields");if(!n)continue;
         if(!header){if(n!=1||strcmp(w[0],"FS2"))fail("expected FS2 header");header=1;continue;}
         if(!strcmp(w[0],"surface")){
             SurfaceSet *r;SurfaceRef ref;
@@ -442,8 +443,8 @@ static void parse_fs2(lump_t *l) {
             g->order=checked((size_t)(3*g->np+1)*sizeof(*g->order));
             for(j=0;j<r->n;j++){
                 SurfaceRef ref=r->ref[j];
-                raw_sector_t s=ctx->author_secs[ref.donor];
-                g->p[j]=(Plane){ref.ceiling?s.ceil_h:s.floor_h,s.floor_index,s.ceiling_index,ref.donor};
+                raw_sector_t donor=ctx->author_secs[ref.donor];
+                g->p[j]=(Plane){ref.ceiling?donor.ceil_h:donor.floor_h,donor.floor_index,donor.ceiling_index,ref.donor};
             }
         }
         ctx->membership[i]=ctx->membership[a];
@@ -756,7 +757,7 @@ static void native_band_backing(int li,int flip,int own,int opp,raw_sidedef_t st
  * properties and linedef material (never the donor's tag or flags).
  * The physical line remains unchanged. */
 static void native_span(int li,int flip,int lo,int hi,int ceiling,int slot,
-                        raw_sidedef_t original,int first,int last,int force) {
+                        raw_sidedef_t source_side,int first,int last,int force) {
     int j,overlap=force,tex,source_lo=lo,source_hi=hi;
     WallMaterial material=native_wall_material(li,flip);
     int other=sideowner(AT(ctx->line,raw_linedef_t,li),1-flip);
@@ -766,7 +767,7 @@ static void native_span(int li,int flip,int lo,int hi,int ceiling,int slot,
         if(slot==2)source_lo=adjacent.ceil_h;
     }
     if(lo>=hi)return;
-    tex=slot==0?original.mid_index:slot==1?original.lower_index:original.upper_index;
+    tex=slot==0?source_side.mid_index:slot==1?source_side.lower_index:source_side.upper_index;
     if(tex==BLANK||tex==NONE)return;
     for(j=first;j<last;j++){
         Wall w=AT(ctx->walls,Wall,j);
@@ -778,9 +779,9 @@ static void native_span(int li,int flip,int lo,int hi,int ceiling,int slot,
     if(!overlap)return;
     blank_physical_slot(li,flip,slot);
     {
-        raw_sidedef_t style=original;
+        raw_sidedef_t style=source_side;
         style.lower_index=tex;
-        style.y_offset=(uint16_t)native_wall_y(original.y_offset,slot,source_lo,source_hi,
+        style.y_offset=(uint16_t)native_wall_y(source_side.y_offset,slot,source_lo,source_hi,
                                                hi,ceiling,material);
         add_band(li,flip,lo,hi,ceiling,style,material);
     }
@@ -1993,14 +1994,7 @@ static glbsp_ret_e read_metadata_options(lump_t *meta) {
         char *w[5],*p,*comment;int n=0,a,b;
         next=strchr(line,'\n');if(next)*next++=0;
         comment=strchr(line,'#');if(comment)*comment=0;
-        for(p=line;*p;){
-            while(isspace((unsigned char)*p))p++;
-            if(!*p)break;
-            if(n==5)goto done;
-            w[n++]=p;
-            while(*p&&!isspace((unsigned char)*p))p++;
-            if(*p)*p++=0;
-        }
+        n=tokenize(line,w,5);if(n<0)goto done;
         if(!n)continue;
         if(!strcmp(w[0],"clip")){
             int bottom;
@@ -2204,12 +2198,8 @@ static int same_compact_sector(const CompactSector *x,const CompactSector *y) {
     return x->source==y->source && x->role==y->role &&
         !memcmp(&x->sector,&y->sector,sizeof(x->sector));
 }
-static int compact_root(int *parent,int i) {
-    while(parent[i]!=i){parent[i]=parent[parent[i]];i=parent[i];}
-    return i;
-}
 static void compact_join(int *parent,int a,int b) {
-    a=compact_root(parent,a);b=compact_root(parent,b);
+    a=UtilComponentRoot(parent,a);b=UtilComponentRoot(parent,b);
     if(a!=b){if(a<b)parent[b]=a;else parent[a]=b;}
 }
 /* Discard only duplicate inert ownership anchors after their sectors and
@@ -2343,7 +2333,7 @@ static void compact_helper_sectors(void) {
     for(i=0;i<n;i++){
         raw_sector_t s=AT(ctx->sec,raw_sector_t,i);
         if(i<ctx->oldsecs||deny[i]||s.tag||s.special||(s.flag&~0x0200u))
-            gameplay[compact_root(parent,i)]=1;
+            gameplay[UtilComponentRoot(parent,i)]=1;
     }
     for(i=ctx->oldsecs;i<n;i++){
         raw_sector_t s=AT(ctx->sec,raw_sector_t,i);
@@ -2353,7 +2343,7 @@ static void compact_helper_sectors(void) {
            Protect all dynamic properties and every gameplay component.
            Do not merge unused visible records (e.g. sky initialization).
            Anchor-bearing caps form a separate equivalence class. */
-        if(gameplay[compact_root(parent,i)]||source<0||source>=ctx->oldsecs||
+        if(gameplay[UtilComponentRoot(parent,i)]||source<0||source>=ctx->oldsecs||
            s.tag||s.special||(s.flag&~0x0200u))
             continue;
         if(!role[i]){

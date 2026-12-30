@@ -422,8 +422,8 @@ superblock_t *CreateSegs(void)
       continue;
 
     // check for Humungously long lines
-    if (abs(line->start->x - line->end->x) >= 10000 ||
-        abs(line->start->y - line->end->y) >= 10000)
+    if (fabs(line->start->x - line->end->x) >= 10000 ||
+        fabs(line->start->y - line->end->y) >= 10000)
     {
       if (UtilComputeDist(line->start->x - line->end->x,
           line->start->y - line->end->y) >= 30000)
