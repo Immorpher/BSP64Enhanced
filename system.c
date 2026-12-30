@@ -19,6 +19,7 @@
 //------------------------------------------------------------------------
 
 #include "system.h"
+#include "util.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -183,9 +184,9 @@ void SetErrorMsg(const char *str, ...)
   _vsnprintf(message_buf, sizeof(message_buf), str, args);
   va_end(args);
 
-  BuildFreeString(cur_state->message);
+  free(cur_state->message);
 
-  cur_state->message = BuildStrDup(message_buf);
+  cur_state->message = UtilStrDup(message_buf);
 }
 
 

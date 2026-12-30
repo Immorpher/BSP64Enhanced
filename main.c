@@ -30,6 +30,7 @@
 #include <assert.h>
 
 #include "display.h"
+#include "util.h"
 
 
 static build_options_t info;
@@ -127,7 +128,7 @@ static int FileExists(const char *filename)
 #define RESP_MAX_ARGS  1000
 #define MAX_WORD_LEN   4000
 
-static const char *resp_argv[RESP_MAX_ARGS+4];
+static char *resp_argv[RESP_MAX_ARGS+4];
 static int resp_argc;
 
 static char word_buffer[MAX_WORD_LEN+4];
@@ -138,7 +139,7 @@ static void AddArg(const char *str)
   if (resp_argc >= RESP_MAX_ARGS)
     TextFatalError("Error: Too many options! (limit is %d)\n", RESP_MAX_ARGS);
 
-  resp_argv[resp_argc++] = BuildStrDup(str);
+  resp_argv[resp_argc++] = UtilStrDup(str);
 }
 
 static void ProcessResponseFile(const char *filename)
@@ -171,9 +172,6 @@ static void ProcessResponseFile(const char *filename)
 
       continue;
     }
-
-    if (isspace(ch) && !in_quote)
-      continue;
 
     if ((ch == '\n' || ch == '\r') && in_quote)
       break;  // causes the unclosed-quotes error
@@ -221,7 +219,7 @@ static void FreeArgumentList(void)
 {
   while (--resp_argc >= 0)
   {
-    BuildFreeString(resp_argv[resp_argc]);
+    free(resp_argv[resp_argc]);
   }
 }
 
@@ -319,16 +317,27 @@ int main(int argc, char **argv)
 
     ShowDivider();
 
-    BuildFreeString(info.input_file);
-    BuildFreeString(info.output_file);
+    free(info.input_file);
+    free(info.output_file);
 
-    info.input_file  = BuildStrDup(info.extra_files[extra_idx]);
+    info.input_file  = UtilStrDup(info.extra_files[extra_idx]);
     info.output_file = NULL;
 
     extra_idx++;
   }
 
   FreeArgumentList();
+
+  free(info.input_file);
+  free(info.output_file);
+  if (info.extra_files)
+  {
+    int i;
+    for (i = 0; info.extra_files[i]; i++)
+      free(info.extra_files[i]);
+    free(info.extra_files);
+  }
+  free(comms.message);
 
   return 0;
 }

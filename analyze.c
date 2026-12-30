@@ -42,8 +42,6 @@
 
 
 #define DEBUG_WALLTIPS   0
-#define DEBUG_POLYOBJ    0
-#define DEBUG_WINDOW_FX  0
 
 #define POLY_BOX_SZ  10
 
@@ -51,7 +49,6 @@
 extern vertex_t  ** lev_vertices;
 extern linedef_t ** lev_linedefs;
 extern sidedef_t ** lev_sidedefs;
-extern sector_t  ** lev_sectors;
 
 
 

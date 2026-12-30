@@ -44,7 +44,6 @@ static FILE *out_file = NULL;
 
 #define DEBUG_DIR   0
 #define DEBUG_LUMP  0
-#define DEBUG_KEYS  0
 
 #define APPEND_BLKSIZE  256
 #define LEVNAME_BUNCH   20
@@ -134,7 +133,7 @@ static INLINE_G void AddLevelName(const char *name)
         (wad.num_level_names + LEVNAME_BUNCH) * sizeof(const char *));
   }
 
-  wad.level_names[wad.num_level_names] = UtilStrDup(name);
+  wad.level_names[wad.num_level_names] = name;
   wad.num_level_names++;
 }
 
@@ -917,21 +916,51 @@ void AppendLevelLump(lump_t *lump, const void *data, int length)
   if (length == 0)
     return;
 
-  if (lump->length == 0)
+  if (length < 0 || lump->length > INT_MAX - length)
+    FatalError("Lump %s exceeds the maximum supported size", lump->name);
+
+  if (lump->space < length)
   {
-    lump->space = MAX(length, APPEND_BLKSIZE);
-    lump->data = UtilCalloc(lump->space);
-  }
-  else if (lump->space < length)
-  {
-    lump->space = MAX(length, APPEND_BLKSIZE);
-    lump->data = UtilRealloc(lump->data, lump->length + lump->space);
+    int required = lump->length + length;
+    int capacity = lump->length + lump->space;
+
+    // Grow by at least 50% rather than reallocating every 256 bytes.
+    // Only the initialized length is ever read or written to the WAD.
+    int growth = MAX(capacity / 2, APPEND_BLKSIZE);
+    int next = capacity > INT_MAX - growth ? INT_MAX : capacity + growth;
+    next = MAX(next, required);
+    lump->data = UtilRealloc(lump->data, next);
+    lump->space = next - lump->length;
   }
 
   memcpy(((char *)lump->data) + lump->length, data, length);
 
   lump->length += length;
   lump->space  -= length;
+}
+
+void AdoptLevelLump(const char *name, void *data, size_t length)
+{
+  lump_t *lump;
+
+  if (length > INT_MAX)
+    FatalError("Lump %s exceeds the maximum supported size", name);
+  if (length && !data)
+    InternalError("Missing data for lump %s", name);
+
+  lump = CreateLevelLump(name);
+
+  if (length == 0)
+  {
+    free(data);
+    return;
+  }
+
+  lump->data = data;
+  lump->length = (int)length;
+  // The producer may have reserved more capacity. The writer only
+  // needs the committed length, so do not depend on that extra space.
+  lump->space = 0;
 }
 
 
@@ -1112,8 +1141,6 @@ build_result_t WriteWadFile(const char *filename)
 //
 void CloseWads(void)
 {
-  int i;
-
   if (in_file)
   {
     fclose(in_file);
@@ -1138,9 +1165,6 @@ void CloseWads(void)
   /* free the level names */
   if (wad.level_names)
   {
-    for (i=0; i < wad.num_level_names; i++)
-      UtilFree((char *) wad.level_names[i]);
-
     UtilFree((void *)wad.level_names);
     wad.level_names = NULL;
   }

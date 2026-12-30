@@ -39,7 +39,9 @@ static void load(FS *ctx,Vec *v,const char *name,int size,int limit) {
     if(n){v->p=FSAlloc(ctx,(size_t)n*size);memcpy(v->p,p,(size_t)n*size);v->n=v->cap=n;}
 }
 static void put(const char *name,Vec *v) {
-    AppendLevelLump(CreateLevelLump(name),v->p,v->n*v->size);
+    AdoptLevelLump(name,v->p,v->n*v->size);
+    v->p=NULL;
+    v->cap=0;
 }
 int FSSideOwner(FS *ctx,raw_linedef_t l,int flip) {
     int s=flip?l.sidedef2:l.sidedef1;
@@ -65,6 +67,15 @@ static void compile(FS *ctx,lump_t *meta) {
     FSVecInit(&ctx->seg,sizeof(raw_seg_t),D64_UNSIGNED_RECORD_LIMIT);FSVecInit(&ctx->ss,sizeof(raw_subsec_t),D64_SIGNED_RECORD_LIMIT);
     FSVecInit(&ctx->node,sizeof(raw_node_t),D64_SIGNED_RECORD_LIMIT);FSVecInit(&ctx->leaf,2,INT_MAX/4);FSVecInit(&ctx->walls,sizeof(Wall),D64_UNSIGNED_RECORD_LIMIT);
     ctx->membership=FSAlloc(ctx,ctx->oldsecs*sizeof(int));
+    for(i=0;i<ctx->oldsecs;i++)ctx->membership[i]=-1;
+    FSParseMetadata(ctx,meta);
+    if(!ctx->ng&&!ctx->wallrefs.n&&!ctx->nvolumes){
+        FSSuppressFlats(ctx);
+        FSWriteRecovery(ctx,meta,counts);
+        PrintMsg("ENHANCED: saved metadata (no surface geometry)\n");
+        return;
+    }
+    // Clip/ownership work tables are only needed when baking geometry.
     ctx->visited=FSAlloc(ctx,ctx->oldsecs);ctx->vertexhash=FSAlloc(ctx,VERTEX_HASH_CAPACITY*sizeof(int));
     ctx->localowner=FSAlloc(ctx,ctx->oldsecs*sizeof(int));ctx->solidback=FSAlloc(ctx,ctx->oldsecs*sizeof(int));
     ctx->anchor=FSAlloc(ctx,D64_SIGNED_INDEX_CAPACITY*sizeof(int));
@@ -78,15 +89,8 @@ static void compile(FS *ctx,lump_t *meta) {
     for(i=0;i<ctx->oldsecs;i++)ctx->sector_source[i]=i;
     ctx->physical_alias=FSAlloc(ctx,ctx->oldlines*sizeof(int));
     for(i=0;i<ctx->oldlines;i++)ctx->physical_alias[i]=-1;
-    for(i=0;i<ctx->oldsecs;i++)ctx->membership[i]=ctx->localowner[i]=ctx->solidback[i]=-1;
+    for(i=0;i<ctx->oldsecs;i++)ctx->localowner[i]=ctx->solidback[i]=-1;
     for(i=0;i<D64_SIGNED_INDEX_CAPACITY;i++)ctx->anchor[i]=-1;
-    FSParseMetadata(ctx,meta);
-    if(!ctx->ng&&!ctx->wallrefs.n&&!ctx->nvolumes){
-        FSSuppressFlats(ctx);
-        FSWriteRecovery(ctx,meta,counts);
-        PrintMsg("ENHANCED: saved metadata (no surface geometry)\n");
-        return;
-    }
     FSValidateGroups(ctx);
     FSBuildDonors(ctx);
     FSPrepareBacking(ctx);
@@ -111,7 +115,8 @@ static void compile(FS *ctx,lump_t *meta) {
      for(a=0;a<ctx->sec.n;a++)if(EnhancedBlind(ctx->sector_source[a]))
          for(b=0;b<ctx->sec.n;b++)if(a!=b)
              D64SetRejectPair(ctx->reject,ctx->sec.n,a,b);
-     AppendLevelLump(CreateLevelLump("REJECT"),ctx->reject,reject_bytes);}
+     AdoptLevelLump("REJECT",ctx->reject,reject_bytes);
+     ctx->reject=NULL;}
     put("VERTEXES",&ctx->vert);put("LINEDEFS",&ctx->line);put("SIDEDEFS",&ctx->side);put("SECTORS",&ctx->sec);
     put("SEGS",&ctx->seg);put("SSECTORS",&ctx->ss);put("LEAFS",&ctx->leaf);put("NODES",&ctx->node);
     FSSuppressFlats(ctx);

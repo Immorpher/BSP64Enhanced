@@ -2247,7 +2247,6 @@ static void BuildTable(void)
 static void RebuildReject(size_t reject_size)
 {
   unsigned char *matrix;
-  lump_t *lump;
   int view, target;
 
 
@@ -2284,13 +2283,10 @@ static void RebuildReject(size_t reject_size)
     D64SetRejectBit(matrix, D64RejectBitIndex(rej_sectors, view, target));
   }
 
-  lump = CreateLevelLump("REJECT");
-
-  AppendLevelLump(lump, matrix, (int) reject_size);
+  AdoptLevelLump("REJECT", matrix, reject_size);
 
   PrintVerbose("Added line-of-sight reject lump\n");
 
-  free(matrix);
   free(rej_table);
   rej_table = NULL;
 }

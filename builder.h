@@ -70,20 +70,18 @@ typedef int boolean_g;
 
 // Node Build Information Structure 
 //
-// Memory note: when changing the string values here (and in
-// build_state_t) they should be freed using BuildFreeString() and
-// allocated with BuildStrDup().  The application has the final
-// responsibility to free the strings in here.
+// The command-line driver owns the allocated filename strings, array
+// of extra filenames, and the build state's error message.
 // 
 typedef struct build_options_s
 {
-  const char *input_file;
-  const char *output_file;
+  char *input_file;
+  char *output_file;
 
   // pointer to a NULL terminated array of strings containing extra
   // input filenames.  Normally this field is NULL.  When there are
   // extra filenames, 'output_file' will be NULL (and a name is derived).
-  const char **extra_files;
+  char **extra_files;
 
   int factor;
 
@@ -119,7 +117,7 @@ build_options_t;
 // Build state, owned by the command-line driver.
 typedef struct build_state_s
 {
-  const char *message;
+  char *message;
   int total_small_warn, total_big_warn;
   int build_pos, file_pos;
 }
@@ -159,7 +157,7 @@ build_result_t;
 //
 build_result_t ParseBuildArgs(build_options_t *info,
     build_state_t *comms,
-    const char ** argv, int argc);
+    char *const *argv, int argc);
 
 // checks the node building parameters in 'info'.  If they are valid,
 // returns BUILD_OK, otherwise an error code is returned.  This
@@ -181,10 +179,6 @@ build_result_t CheckBuildInfo(build_options_t *info,
 // On failure, comms->message describes the error.
 build_result_t BuildWadNodes(const build_options_t *info,
     build_state_t *comms);
-
-// String memory routines used by the command-line parser. Accept NULL.
-const char *BuildStrDup(const char *str);
-void BuildFreeString(const char *str);
 
 
 #ifdef __cplusplus

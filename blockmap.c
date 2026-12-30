@@ -2109,11 +2109,12 @@ static void TrimDonorBlockmapBounds(void)
   if (keep.minx > keep.maxx) goto done;
   for (i=0; i<num_things; i++)
   {
-    thing_t *t = LookupThing(i);
-    if (t->x < old.minx || t->x > old.maxx ||
-        t->y < old.miny || t->y > old.maxy)
+    int x, y;
+    GetThingPosition(i, &x, &y);
+    if (x < old.minx || x > old.maxx ||
+        y < old.miny || y > old.maxy)
       goto done;
-    BoundsAdd(&keep, t->x, t->y);
+    BoundsAdd(&keep, x, y);
   }
 
   {

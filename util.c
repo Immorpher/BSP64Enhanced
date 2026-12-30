@@ -80,42 +80,24 @@ void UtilFree(void *data)
 //
 // Duplicate a string with error checking.
 //
-char *UtilStrDup(const char *str)
+static char *CopyString(const char *str, int len)
 {
-  char *result;
-  int len = (int)strlen(str);
-
-  result = UtilCalloc(len+1);
-
-  if (len > 0)
-    memcpy(result, str, len);
-  
-  result[len] = 0;
-
+  char *result = UtilCalloc(len + 1);
+  memcpy(result, str, len);
   return result;
 }
 
-//
-// UtilStrNDup
-//
-// Duplicate a limited length string.
-//
+char *UtilStrDup(const char *str)
+{
+  return CopyString(str, (int)strlen(str));
+}
+
 char *UtilStrNDup(const char *str, int size)
 {
-  char *result;
   int len;
-
-  for (len=0; len < size && str[len]; len++)
+  for (len = 0; len < size && str[len]; len++)
   { }
-
-  result = UtilCalloc(len+1);
-
-  if (len > 0)
-    memcpy(result, str, len);
-  
-  result[len] = 0;
-
-  return result;
+  return CopyString(str, len);
 }
 
 int UtilStrCaseCmp(const char *A, const char *B)
@@ -123,8 +105,9 @@ int UtilStrCaseCmp(const char *A, const char *B)
   for (; *A || *B; A++, B++)
   {
     // this test also catches end-of-string conditions
-    if (toupper(*A) != toupper(*B))
-      return (toupper(*A) - toupper(*B));
+    int diff = toupper((unsigned char)*A) - toupper((unsigned char)*B);
+    if (diff != 0)
+      return diff;
   }
 
   // strings are equal

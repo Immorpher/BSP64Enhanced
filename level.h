@@ -153,7 +153,7 @@ typedef struct linedef_s
   vertex_t *end;      // ... to this vertex
 
   sidedef_t *right;   // right sidedef
-  sidedef_t *left;    // left sidede, or NULL if none
+  sidedef_t *left;    // left sidedef, or NULL if none
 
   // line is marked two-sided
   char two_sided;
@@ -181,15 +181,6 @@ typedef struct linedef_s
   int source_index;  // Immutable authoring LINEDEFS index.
 }
 linedef_t;
-
-
-typedef struct thing_s
-{
-  // Only the coordinates are needed for donor BLOCKMAP bounds.
-  // The full 14-byte THINGS records are preserved verbatim.
-  int x, y;
-}
-thing_t;
 
 
 typedef struct seg_s
@@ -355,7 +346,6 @@ vertex_t *NewVertex(void);
 linedef_t *NewLinedef(void);
 sidedef_t *NewSidedef(void);
 sector_t *NewSector(void);
-thing_t *NewThing(void);
 seg_t *NewSeg(void);
 subsec_t *NewSubsec(void);
 node_t *NewNode(void);
@@ -366,10 +356,9 @@ vertex_t *LookupVertex(int index);
 linedef_t *LookupLinedef(int index);
 sidedef_t *LookupSidedef(int index);
 sector_t *LookupSector(int index);
-thing_t *LookupThing(int index);
+// Read a position from the original, immutable 14-byte THINGS record.
+void GetThingPosition(int index, int *x, int *y);
 subsec_t *LookupSubsec(int index);
-
-// check whether the current level already has normal nodes
 
 // load all level data for the current level
 void LoadLevel(void);

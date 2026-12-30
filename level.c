@@ -66,7 +66,8 @@ LEVELARRAY(vertex_t,  lev_vertices,   num_vertices)
 LEVELARRAY(linedef_t, lev_linedefs,   num_linedefs)
 LEVELARRAY(sidedef_t, lev_sidedefs,   num_sidedefs)
 LEVELARRAY(sector_t,  lev_sectors,    num_sectors)
-LEVELARRAY(thing_t,   lev_things,     num_things)
+static const raw_thing_t *level_things;
+int num_things = 0;
 
 static LEVELARRAY(seg_t,     segs,       num_segs)
 static LEVELARRAY(subsec_t,  subsecs,    num_subsecs)
@@ -102,9 +103,6 @@ sidedef_t *NewSidedef(void)
 
 sector_t *NewSector(void)
   ALLIGATOR(sector_t, lev_sectors, num_sectors)
-
-thing_t *NewThing(void)
-  ALLIGATOR(thing_t, lev_things, num_things)
 
 seg_t *NewSeg(void)
   ALLIGATOR(seg_t, segs, num_segs)
@@ -144,9 +142,6 @@ static void FreeSidedefs(void)
 static void FreeSectors(void)
   FREEMASON(sector_t, lev_sectors, num_sectors)
 
-static void FreeThings(void)
-  FREEMASON(thing_t, lev_things, num_things)
-
 static void FreeSegs(void)
   FREEMASON(seg_t, segs, num_segs)
 
@@ -182,8 +177,14 @@ sidedef_t *LookupSidedef(int index)
 sector_t *LookupSector(int index)
   LOOKERUPPER(lev_sectors, num_sectors, "sector")
   
-thing_t *LookupThing(int index)
-  LOOKERUPPER(lev_things, num_things, "thing")
+void GetThingPosition(int index, int *x, int *y)
+{
+  if (index < 0 || index >= num_things)
+    FatalError("No such thing number #%d", index);
+
+  *x = SINT16(level_things[index].x);
+  *y = SINT16(level_things[index].y);
+}
 
 subsec_t *LookupSubsec(int index)
   LOOKERUPPER(subsecs, num_subsecs, "subsector")
@@ -280,20 +281,13 @@ static void GetSectors(void)
 //
 static void GetThings(void)
 {
-  int i, count;
-  const raw_thing_t *raw = ReadLevelRecords("THINGS","Things",
+  int count;
+  level_things = ReadLevelRecords("THINGS","Things",
       sizeof(raw_thing_t),&count,TRUE,__func__);
 
-  // A missing THINGS lump warns but does not prevent node building.
-  if (!raw) return;
-
-  for (i=0; i < count; i++, raw++)
-  {
-    thing_t *thing = NewThing();
-
-    thing->x = SINT16(raw->x);
-    thing->y = SINT16(raw->y);
-  }
+  // THINGS is never rewritten by the native compiler. Borrow the loaded
+  // bytes instead of allocating and decoding every thing on every trial.
+  num_things = level_things ? count : 0;
 }
 
 //
@@ -982,7 +976,8 @@ void FreeLevel(void)
   FreeSidedefs();
   FreeLinedefs();
   FreeSectors();
-  FreeThings();
+  level_things = NULL;
+  num_things = 0;
   FreeSegs();
   FreeSubsecs();
   FreeNodes();

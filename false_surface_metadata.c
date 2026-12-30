@@ -609,8 +609,7 @@ static build_result_t restore_recovery(lump_t *meta) {
         unsigned char *copy=malloc(author_len);
         if(!copy)return rec_error("out of memory restoring authoring metadata");
         memcpy(copy,author,author_len);
-        AppendLevelLump(CreateLevelLump("ENHANCED"),copy,author_len);
-        free(copy);
+        AdoptLevelLump("ENHANCED",copy,author_len);
     }
     PrintMsg("ENHANCED: restored original authoring geometry for %s\n",GetLevelName());
     return BUILD_OK;
@@ -618,7 +617,7 @@ static build_result_t restore_recovery(lump_t *meta) {
 void FSWriteRecovery(FS *ctx,lump_t *meta,const uint32_t counts[4]) {
     int i,n=0; size_t size=REC_FIXED,pos; unsigned char *p;
     if(!recovery_captured)FSFail(ctx,"missing original source snapshot");
-    for(i=0;i<ctx->sec.n;i++)if(ctx->anchor[i]>=0)n++;
+    if(ctx->anchor)for(i=0;i<ctx->sec.n;i++)if(ctx->anchor[i]>=0)n++;
     size+=(size_t)meta->length+(size_t)n*8;
     if(size>INT_MAX-4)FSFail(ctx,"recovery metadata too large");
     for(i=0;i<REC_COUNT;i++)if(original[i].len!=ABSENT){
@@ -641,12 +640,11 @@ void FSWriteRecovery(FS *ctx,lump_t *meta,const uint32_t counts[4]) {
     for(i=0;i<REC_COUNT;i++)if(original[i].len!=ABSENT&&original[i].len){
         memcpy(p+pos,original[i].data,original[i].len);pos+=original[i].len;
     }
-    for(i=0;i<ctx->sec.n;i++)if(ctx->anchor[i]>=0){
+    if(ctx->anchor)for(i=0;i<ctx->sec.n;i++)if(ctx->anchor[i]>=0){
         rec_write(p+pos,ctx->anchor[i]);rec_write(p+pos+4,i);pos+=8;
     }
     rec_write(p+8,rec_crc(p+12,size-12));
-    AppendLevelLump(CreateLevelLump("ENHANCED"),p,size);
-    free(p);
+    AdoptLevelLump("ENHANCED",p,size);
 }
 
 build_result_t FalseSurfaceCheck(void) {

@@ -21,6 +21,7 @@
 #ifndef BSP64_WAD_H
 #define BSP64_WAD_H
 
+#include <stddef.h>
 #include "structs.h"
 #include "system.h"
 
@@ -48,7 +49,7 @@ typedef struct wad_s
   // current level
   struct lump_s *current_level;
 
-  // array of level names found
+  // borrowed names of level markers; owned by the directory entries
   const char ** level_names;
   int num_level_names;
 }
@@ -134,7 +135,7 @@ build_result_t ReadWadFile(const char *filename);
 
 // open the output wad file and write the contents.  Any lumps marked
 // as copyable will be copied from the input file instead of from
-// memory.  Lumps marked as ignorable will be skipped.
+// memory.
 //
 // Returns BUILD_OK if all went well, otherwise an error code (in
 // which case cur_state->message has been set -- but no files/memory
@@ -166,8 +167,6 @@ const char *GetLevelName(void);
 lump_t *FindLevelLump(const char *name);
 void RemoveLevelLump(const char *name);
 
-// tests if the level lump contains nothing but zeros.
-
 // create a new lump in the current level with the given name.  If
 // such a lump already exists, it is truncated to zero length.
 //
@@ -177,6 +176,11 @@ lump_t *CreateLevelLump(const char *name);
 // with the above function).
 //
 void AppendLevelLump(lump_t *lump, const void *data, int length);
+
+// Replace a lump with a caller-owned heap buffer, without copying it.
+// The WAD takes ownership (including when length is zero). The buffer
+// must not be the existing lump's data.
+void AdoptLevelLump(const char *name, void *data, size_t length);
 
 // mark the fact that this level failed to build.
 void MarkSoftFailure(int soft);

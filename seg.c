@@ -386,7 +386,6 @@ static void AddIntersection(cut_builder_t *cuts,
   cut->after = VertexCheckOpen(vert, part->pdx, part->pdy);
 
   cut->next = NULL;
-  cut->prev = cuts->tail;
   if (cuts->tail)
     cuts->tail->next = cut;
   else
@@ -429,7 +428,6 @@ static intersection_t *SortCuts(intersection_t *head)
       next = b;
       b = b->next;
     }
-    next->prev = tail;
     if (tail)
       tail->next = next;
     else
@@ -1308,8 +1306,6 @@ void SeparateSegs(superblock_t *seg_list, seg_t *part,
     cut->vertex->cut_seen = FALSE;
 
   *cut_list = SortCuts(cuts.head);
-  if (*cut_list)
-    (*cut_list)->prev = NULL;
 }
 
 

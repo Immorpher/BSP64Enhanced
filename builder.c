@@ -46,57 +46,26 @@ build_state_t *cur_state = NULL;
 
 const build_options_t default_buildinfo =
 {
-  NULL,    // input_file
-  NULL,    // output_file
-  NULL,    // extra_files
-
-  DEFAULT_FACTOR,  // factor
-
-  FALSE,   // no_reject
-  FALSE,   // no_progress
-  FALSE,   // quiet
-  FALSE,   // mini_warnings
-  FALSE,   // comp_edge
-  FALSE,   // no_block_rem
-  FALSE,   // fast
-
-  FALSE,   // load_all
-  FALSE,   // no_prune
-  FALSE,   // merge_vert
-  FALSE,   // skip_self_ref
-  FALSE,   // no_trials
-  FALSE,   // factor_given
-  FALSE,   // no_origin_search
-  FALSE,   // n64
-
-  FALSE,   // unbake
-  DEFAULT_BLOCK_LIMIT,   // block_limit
-
-  FALSE,   // missing_output
-  FALSE    // same_filenames
+  .factor = DEFAULT_FACTOR,
+  .block_limit = DEFAULT_BLOCK_LIMIT
 };
 
-const build_state_t default_buildcomms =
-{
-  NULL,    // message
-  0, 0,    // total warnings
-  0, 0     // build and file positions
-};
+const build_state_t default_buildcomms = { 0 };
 
 
 /* ----- option parsing ----------------------------- */
 
 #define EXTRA_BLOCK  10  /* includes terminating NULL */
 
-static void AddExtraFile(build_options_t *info, const char *str)
+static void AddExtraFile(build_options_t *info, char *str)
 {
   int count = 0;
   int space;
 
   if (! info->extra_files)
   {
-    info->extra_files = (const char **)
-        UtilCalloc(EXTRA_BLOCK * sizeof(const char *));
+    info->extra_files = (char **)
+        UtilCalloc(EXTRA_BLOCK * sizeof(char *));
 
     info->extra_files[0] = str;
     info->extra_files[1] = NULL;
@@ -111,8 +80,8 @@ static void AddExtraFile(build_options_t *info, const char *str)
 
   if (space == 0)
   {
-    info->extra_files = (const char **) UtilRealloc((void *)info->extra_files,
-        (count + 1 + EXTRA_BLOCK) * sizeof(const char *));
+    info->extra_files = (char **) UtilRealloc((void *)info->extra_files,
+        (count + 1 + EXTRA_BLOCK) * sizeof(char *));
   }
 
   info->extra_files[count]   = str;
@@ -133,7 +102,7 @@ static void AddExtraFile(build_options_t *info, const char *str)
 
 build_result_t ParseBuildArgs(build_options_t *info,
     build_state_t *comms,
-    const char ** argv, int argc)
+    char *const *argv, int argc)
 {
   const char *opt_str;
   int num_files = 0;
@@ -157,12 +126,12 @@ build_result_t ParseBuildArgs(build_options_t *info,
 
       if (num_files >= 1)
       {
-        AddExtraFile(info, BuildStrDup(argv[0]));
+        AddExtraFile(info, UtilStrDup(argv[0]));
       }
       else
       {
-        BuildFreeString(info->input_file);
-        info->input_file = BuildStrDup(argv[0]);
+        free(info->input_file);
+        info->input_file = UtilStrDup(argv[0]);
       }
 
       num_files++;
@@ -202,8 +171,8 @@ build_result_t ParseBuildArgs(build_options_t *info,
         return BUILD_BAD_ARGS;
       }
 
-      BuildFreeString(info->output_file);
-      info->output_file = BuildStrDup(argv[1]);
+      free(info->output_file);
+      info->output_file = UtilStrDup(argv[1]);
 
       got_output = TRUE;
 
@@ -304,7 +273,7 @@ build_result_t CheckBuildInfo(build_options_t *info,
     char buffer[512];
     char *dot_pos;
 
-    BuildFreeString(info->output_file);
+    free(info->output_file);
 
     strncpy(buffer, info->input_file, 480);
     buffer[480] = 0;
@@ -316,7 +285,7 @@ build_result_t CheckBuildInfo(build_options_t *info,
 
     strcat(buffer, "_nodes.wad");
 
-    info->output_file = BuildStrDup(buffer);
+    info->output_file = UtilStrDup(buffer);
     info->missing_output = TRUE;
   }
 
@@ -341,25 +310,6 @@ build_result_t CheckBuildInfo(build_options_t *info,
   }
 
   return BUILD_OK;
-}
-
-
-/* ----- memory functions --------------------------- */
-
-const char *BuildStrDup(const char *str)
-{
-  if (! str)
-    return NULL;
-
-  return UtilStrDup(str);
-}
-
-void BuildFreeString(const char *str)
-{
-  if (! str)
-    return;
-
-  UtilFree((char *) str);
 }
 
 

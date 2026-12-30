@@ -191,43 +191,6 @@ void FreeSuper(superblock_t *block)
   quick_alloc_supers = block;
 }
 
-#if 0 // DEBUGGING CODE
-static void TestSuperWorker(superblock_t *block, int *real, int *mini)
-{
-  seg_t *cur;
-  int num;
-
-  for (cur=block->segs; cur; cur=cur->next)
-  {
-    if (cur->linedef)
-      (*real) += 1;
-    else
-      (*mini) += 1;
-  }
-
-  for (num=0; num < 2; num++)
-  {
-    if (block->subs[num])
-      TestSuperWorker(block->subs[num], real, mini);
-  }
-}
-
-//
-// TestSuper
-//
-void TestSuper(superblock_t *block)
-{
-  int real_num = 0;
-  int mini_num = 0;
-
-  TestSuperWorker(block, &real_num, &mini_num);
-
-  if (real_num != block->real_num || mini_num != block->mini_num)
-    InternalError("TestSuper FAILED: block=%p %d/%d != %d/%d",
-      block, block->real_num, block->mini_num, real_num, mini_num);
-}
-#endif
-
 //
 // AddSegToSuper
 //

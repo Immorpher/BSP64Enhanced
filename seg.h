@@ -52,7 +52,6 @@ typedef struct intersection_s
   // link in list.  The intersection list is kept sorted by
   // along_dist, in ascending order.
   struct intersection_s *next;
-  struct intersection_s *prev;
 
   // vertex in question
   vertex_t *vertex;
