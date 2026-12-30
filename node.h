@@ -68,9 +68,8 @@ int ComputeBspHeight(node_t *node);
 //
 void ClockwiseBspTree(node_t *root);
 
-// traverse the BSP tree and do whatever is necessary to convert the
-// node information from GL standard to normal standard (for example,
-// removing minisegs).
+// Remove leaf-only minisegs after writing LEAFS, before writing the
+// native Doom 64 SEGS and SSECTORS lumps.
 //
 void NormaliseBspTree(node_t *root);
 
@@ -87,6 +86,5 @@ void CompactBspTree(node_t *root);
 // estimated byte size of the tree dependent lumps (for trial builds)
 long ComputeTreeScore(void);
 
-extern int compact_stat_segs, compact_stat_minis;
 
 #endif /* BSP64_NODE_H */

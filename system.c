@@ -81,96 +81,148 @@ void InternalError(const char *str, ...)
   TextFatalError("\nINTERNAL ERROR: *** %s ***\n\n", message_buf);
 }
 
-int trial_mute = 0;
+// A trial log holds formatted messages from a single candidate build.
+// Keep the kind as well as the message, so replay preserves verboseness,
+// warning totals and the diagnostic order of a normal build.
+typedef enum
+{
+  MSG_NORMAL, MSG_VERBOSE, MSG_WARNING, MSG_MINOR
+} message_kind_t;
 
-//
-// PrintMsg
-//
+struct trial_log_s
+{
+  char *data;
+  size_t length, capacity;
+};
+
+static trial_log_t *trial_log;
+
+void BeginTrialLog(void)
+{
+  assert(!trial_log);
+  trial_log = UtilCalloc(sizeof(*trial_log));
+}
+
+trial_log_t *EndTrialLog(void)
+{
+  trial_log_t *log = trial_log;
+  trial_log = NULL;
+  return log;
+}
+
+static void OutputMessage(message_kind_t kind, const char *msg)
+{
+  switch (kind)
+  {
+    case MSG_NORMAL:
+      TextPrintMsg("%s", msg);
+#if DEBUG_ENABLED
+      PrintDebug(">>> %s", msg);
+#endif
+      break;
+    case MSG_VERBOSE:
+      if (!cur_info->quiet)
+        TextPrintMsg("%s", msg);
+#if DEBUG_ENABLED
+      PrintDebug(">>> %s", msg);
+#endif
+      break;
+    case MSG_WARNING:
+      TextPrintMsg("Warning: %s", msg);
+      cur_state->total_big_warn++;
+#if DEBUG_ENABLED
+      PrintDebug("Warning: %s", msg);
+#endif
+      break;
+    case MSG_MINOR:
+      if (cur_info->mini_warnings)
+        TextPrintMsg("Warning: %s", msg);
+      cur_state->total_small_warn++;
+#if DEBUG_ENABLED
+      PrintDebug("MiniWarn: %s", msg);
+#endif
+      break;
+  }
+}
+
+void FinishTrialLog(trial_log_t *log, int replay)
+{
+  size_t pos = 0;
+
+  if (!log)
+    return;
+
+  if (replay)
+  {
+    while (pos < log->length)
+    {
+      message_kind_t kind = (message_kind_t) log->data[pos++];
+      const char *msg = log->data + pos;
+      OutputMessage(kind, msg);
+      pos += strlen(msg) + 1;
+    }
+  }
+  free(log->data);
+  UtilFree(log);
+}
+
+static void EmitMessage(message_kind_t kind, const char *str, va_list args)
+{
+  _vsnprintf(message_buf, sizeof(message_buf), str, args);
+  message_buf[sizeof(message_buf) - 1] = 0;
+
+  if (trial_log)
+  {
+    size_t len = strlen(message_buf) + 1;
+    size_t need = trial_log->length + 1 + len;
+    if (need > trial_log->capacity)
+    {
+      size_t cap = trial_log->capacity ? trial_log->capacity * 2 : 4096;
+      if (cap < need)
+        cap = need;
+      if (cap > INT_MAX)
+        FatalError("Trial diagnostics are too large");
+      trial_log->data = UtilRealloc(trial_log->data, (int) cap);
+      trial_log->capacity = cap;
+    }
+    trial_log->data[trial_log->length++] = (char) kind;
+    memcpy(trial_log->data + trial_log->length, message_buf, len);
+    trial_log->length += len;
+  }
+  else
+    OutputMessage(kind, message_buf);
+}
+
 void PrintMsg(const char *str, ...)
 {
   va_list args;
-
-  if (trial_mute)
-    return;
-
   va_start(args, str);
-  _vsnprintf(message_buf, sizeof(message_buf), str, args);
+  EmitMessage(MSG_NORMAL, str, args);
   va_end(args);
-
-  TextPrintMsg("%s", message_buf);
-
-#if DEBUG_ENABLED
-  PrintDebug(">>> %s", message_buf);
-#endif
 }
 
-//
-// PrintVerbose
-//
 void PrintVerbose(const char *str, ...)
 {
   va_list args;
-
-  if (trial_mute)
-    return;
-
   va_start(args, str);
-  _vsnprintf(message_buf, sizeof(message_buf), str, args);
+  EmitMessage(MSG_VERBOSE, str, args);
   va_end(args);
-
-  if (! cur_info->quiet)
-    TextPrintMsg("%s", message_buf);
-
-#if DEBUG_ENABLED
-  PrintDebug(">>> %s", message_buf);
-#endif
 }
 
-//
-// PrintWarn
-//
 void PrintWarn(const char *str, ...)
 {
   va_list args;
-
-  if (trial_mute)
-    return;
-
   va_start(args, str);
-  _vsnprintf(message_buf, sizeof(message_buf), str, args);
+  EmitMessage(MSG_WARNING, str, args);
   va_end(args);
-
-  TextPrintMsg("Warning: %s", message_buf);
-
-  cur_state->total_big_warn++;
-
-#if DEBUG_ENABLED
-  PrintDebug("Warning: %s", message_buf);
-#endif
 }
 
-//
-// PrintMiniWarn
-//
 void PrintMiniWarn(const char *str, ...)
 {
   va_list args;
-
-  if (trial_mute)
-    return;
-
   va_start(args, str);
-  _vsnprintf(message_buf, sizeof(message_buf), str, args);
+  EmitMessage(MSG_MINOR, str, args);
   va_end(args);
-
-  if (cur_info->mini_warnings)
-    TextPrintMsg("Warning: %s", message_buf);
-
-  cur_state->total_small_warn++;
-
-#if DEBUG_ENABLED
-  PrintDebug("MiniWarn: %s", message_buf);
-#endif
 }
 
 //

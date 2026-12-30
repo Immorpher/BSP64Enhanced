@@ -366,6 +366,11 @@ void LoadLevel(void);
 // free all level data
 void FreeLevel(void);
 
+// Hold one completed trial without copying or relocating its geometry.
+typedef struct level_snapshot_s level_snapshot_t;
+void RetainLevel(level_snapshot_t **snapshot);
+void RestoreLevel(level_snapshot_t **snapshot);
+
 // save the newly computed NODE info etc..
 void SaveLevel(node_t *root_node);
 

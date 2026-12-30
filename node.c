@@ -1688,7 +1688,7 @@ static void NormaliseSubsector(subsec_t *sub)
 #     endif
 
       // set index to a really high value, so that SortSegs() will
-      // move all the minisegs to the top of the seg array.
+      // move all the minisegs after the real segs.
       cur->index = 1<<24;
     }
   }
@@ -1828,9 +1828,6 @@ void N64FixLeafOrigins(void)
 // VERTEXES lump (see PutVertices).
 //
 
-int compact_stat_segs  = 0;
-int compact_stat_minis = 0;
-
 #define COMPACT_EPS  (1.0 / 128.0)
 
 static int CompactCanMerge(seg_t *a, seg_t *b)
@@ -1904,8 +1901,6 @@ static void CompactSubsector(subsec_t *sub)
 
     if (m > 0 && CompactCanMerge(out[m-1], a))
     {
-      if (a->linedef) compact_stat_segs++; else compact_stat_minis++;
-
       out[m-1]->end = a->end;
       RecomputeSeg(out[m-1]);
       CompactDrop(a);
@@ -1918,8 +1913,6 @@ static void CompactSubsector(subsec_t *sub)
   // the list is a closed loop: the last piece may continue the first
   if (m > 3 && CompactCanMerge(out[m-1], out[0]))
   {
-    if (out[0]->linedef) compact_stat_segs++; else compact_stat_minis++;
-
     out[m-1]->end = out[0]->end;
     RecomputeSeg(out[m-1]);
     CompactDrop(out[0]);
@@ -1981,7 +1974,7 @@ long ComputeTreeScore(void)
     }
   }
 
-  score += (long) num_nodes * 28;
+  score += (long) num_nodes * sizeof(raw_node_t);
 
   return score;
 }

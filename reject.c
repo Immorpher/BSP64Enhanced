@@ -98,7 +98,13 @@ typedef REJECT_NUM num_t;
 
 #define BLK_RING  16
 
-typedef struct { num_t x, y; } pt_t;
+typedef struct
+{
+  num_t x, y;
+  double cached_x, cached_y;  // cached coordinates for original lattice points
+  int exact;                  // cleared when a sight endpoint is interpolated
+}
+pt_t;
 typedef struct { double lx, ly, hx, hy; int valid; } shadow_box_t;
 
 typedef struct
@@ -311,16 +317,13 @@ static void BuildGrid(const pt_t *pts, int num_pts)
 // one.  Extra cells only mean a few more lines to look at.
 #define MARK_PAD  1e-3
 
-static void MarkEdge(ctx_t *c, const pt_t *p1, const pt_t *p2)
+static void MarkEdge(ctx_t *c, double x0, double y0, double x1, double y1)
 {
   const double inv = 1.0 / BLOCK_SIZE;
 
-  double x0 = (double) (p1->x - grid_x0), y0 = (double) (p1->y - grid_y0);
-  double x1 = (double) (p2->x - grid_x0), y1 = (double) (p2->y - grid_y0);
-
   double ymin = (y0 < y1) ? y0 : y1;
   double ymax = (y0 < y1) ? y1 : y0;
-  double slope = (y1 != y0) ? (x1 - x0) / (y1 - y0) : 0.0;
+  double slope;
 
   // After clamping to zero, floor and truncation give the same cell
   // for every representable index, including negative coordinates.
@@ -332,6 +335,23 @@ static void MarkEdge(ctx_t *c, const pt_t *p1, const pt_t *p2)
   if (ry0 < c->loRow) c->loRow = ry0;
   if (ry1 > c->hiRow) c->hiRow = ry1;
 
+  // An axis-aligned edge has the same padded column span in every
+  // touched row. Compute it once instead of projecting the endpoints
+  // and clamping the result again in each row.
+  if (x0 == x1 || y0 == y1)
+  {
+    int cx0 = ClampInt((int) ((MIN(x0, x1) - MARK_PAD) * inv), 0, grid_cols - 1);
+    int cx1 = ClampInt((int) ((MAX(x0, x1) + MARK_PAD) * inv), 0, grid_cols - 1);
+
+    for (ry = ry0; ry <= ry1; ry++)
+    {
+      if (cx0 < c->bound_lo[ry]) c->bound_lo[ry] = cx0;
+      if (cx1 > c->bound_hi[ry]) c->bound_hi[ry] = cx1;
+    }
+    return;
+  }
+
+  slope = (x1 - x0) / (y1 - y0);
   for (ry = ry0; ry <= ry1; ry++)
   {
     double ylo = ymin > ry * (double) BLOCK_SIZE ? ymin : ry * (double) BLOCK_SIZE;
@@ -339,15 +359,8 @@ static void MarkEdge(ctx_t *c, const pt_t *p1, const pt_t *p2)
     double xa, xb, xmin, xmax;
     int cx0, cx1;
 
-    if (y1 == y0)
-    {
-      xa = x0; xb = x1;
-    }
-    else
-    {
-      xa = x0 + (ylo - y0) * slope;
-      xb = x0 + (yhi - y0) * slope;
-    }
+    xa = x0 + (ylo - y0) * slope;
+    xb = x0 + (yhi - y0) * slope;
 
     xmin = ((xa < xb) ? xa : xb) - MARK_PAD;
     xmax = ((xa < xb) ? xb : xa) + MARK_PAD;
@@ -362,13 +375,25 @@ static void MarkEdge(ctx_t *c, const pt_t *p1, const pt_t *p2)
 
 static void MarkBlockMap(ctx_t *c, world_t *w)
 {
+  // Every endpoint belongs to two of the four sight-region edges.
+  // Convert each to grid-relative coordinates just once, retaining the
+  // same subtraction and rounding as the original per-edge conversion.
+  double sx = (double) (w->src->start->x - grid_x0);
+  double sy = (double) (w->src->start->y - grid_y0);
+  double ex = (double) (w->src->end->x - grid_x0);
+  double ey = (double) (w->src->end->y - grid_y0);
+  double tx = (double) (w->tgt->start->x - grid_x0);
+  double ty = (double) (w->tgt->start->y - grid_y0);
+  double ux = (double) (w->tgt->end->x - grid_x0);
+  double uy = (double) (w->tgt->end->y - grid_y0);
+
   c->loRow = grid_rows;
   c->hiRow = -1;
 
-  MarkEdge(c, w->src->start, w->src->end);
-  MarkEdge(c, w->tgt->start, w->tgt->end);
-  MarkEdge(c, w->src->start, w->tgt->end);
-  MarkEdge(c, w->tgt->start, w->src->end);
+  MarkEdge(c, sx, sy, ex, ey);
+  MarkEdge(c, tx, ty, ux, uy);
+  MarkEdge(c, sx, sy, ux, uy);
+  MarkEdge(c, tx, ty, ex, ey);
 }
 
 static int FindInterveningLines(ctx_t *c, lineset_t *set)
@@ -576,7 +601,7 @@ typedef struct
 }
 sight_bounds_t;
 
-static INLINE_G int OutsideSight(const solid_t *line, const sight_bounds_t *b)
+static inline GCCATTR((always_inline)) int OutsideSight(const solid_t *line, const sight_bounds_t *b)
 {
   // Original solid endpoints came from doubles. Use their precomputed
   // extents only when the query bounds are exactly representable too.
@@ -610,7 +635,7 @@ static INLINE_G int OutsideSight(const solid_t *line, const sight_bounds_t *b)
 // Return 1 for a complete blocker, -1 when both projected endpoints
 // lie entirely outside the opening, or 0 to retain the line. Only
 // called for original endpoints on the proven lattice.
-static INLINE_G int ExactBlock(const solid_t *line, const sight_bounds_t *b)
+static inline GCCATTR((always_inline)) int ExactBlock(const solid_t *line, const sight_bounds_t *b)
 {
   double sy = b->dx * (line->y1 - b->y) - b->dy * (line->x1 - b->x);
   if (sy >= 0 || sy <= b->min_y)
@@ -673,10 +698,10 @@ static void PrepareSight(ctx_t *c, const trans_t *src, const trans_t *tgt,
   b->exactProjection = exact;
   if (exact)
   {
-    double sx = (double)src->start->x, sy = (double)src->start->y;
-    double ex = (double)src->end->x, ey = (double)src->end->y;
-    double tx = (double)tgt->start->x, ty = (double)tgt->start->y;
-    double ux = (double)tgt->end->x, uy = (double)tgt->end->y;
+    double sx = src->start->cached_x, sy = src->start->cached_y;
+    double ex = src->end->cached_x, ey = src->end->cached_y;
+    double tx = tgt->start->cached_x, ty = tgt->start->cached_y;
+    double ux = tgt->end->cached_x, uy = tgt->end->cached_y;
     double dx = ux - sx, dy = uy - sy;
     double p1x = dx*(ex-sx) + dy*(ey-sy);
     double p1y = dx*(ey-sy) - dy*(ex-sx);
@@ -847,9 +872,37 @@ static int TrimLines(ctx_t *c, const trans_t *src, const trans_t *tgt, const sig
 
 // which side of the poly-line is the line on?
 //    1 above (not completely below), 0 intersects, -1 below, -2 can't tell
+// Original vertices and unchanged copies lie on the same proven lattice
+// as the blocker projection. Every difference and cross product is exact
+// in double on that lattice. Interpolated polyline endpoints may not be;
+// preserve the long-double solver for every test that touches one.
+static inline int IntersectsExact(const pt_t *p1, const pt_t *p2,
+    const pt_t *t1, const pt_t *t2)
+{
+  double dx = p2->cached_x - p1->cached_x, dy = p2->cached_y - p1->cached_y;
+  double y1 = dx * (t1->cached_y - p1->cached_y) - dy * (t1->cached_x - p1->cached_x);
+  double y2 = dx * (t2->cached_y - p1->cached_y) - dy * (t2->cached_x - p1->cached_x);
+
+  if (y1 > 0 && y2 > 0) return 1;
+  if (y1 <= 0 && y2 <= 0) return -1;
+
+  dx = t2->cached_x - t1->cached_x;
+  dy = t2->cached_y - t1->cached_y;
+  y1 = dx * (p1->cached_y - t1->cached_y) - dy * (p1->cached_x - t1->cached_x);
+  y2 = dx * (p2->cached_y - t1->cached_y) - dy * (p2->cached_x - t1->cached_x);
+
+  if (y1 > 0 && y2 > 0) return -2;
+  if (y1 < 0 && y2 < 0) return -2;
+
+  return 0;
+}
+
 static int Intersects(const pt_t *p1, const pt_t *p2, const pt_t *t1, const pt_t *t2)
 {
   num_t DX, DY, y1, y2;
+
+  if (exact_projection && p1->exact && p2->exact && t1->exact && t2->exact)
+    return IntersectsExact(p1, p2, t1, t2);
 
   DX = p2->x - p1->x;
   DY = p2->y - p1->y;
@@ -1071,6 +1124,7 @@ static int AdjustEndPoints(trans_t *left, trans_t *right, poly_t *upper, poly_t 
     if (t < right->hi)
     {
       right->hi = t;
+      right->hiPoint->exact = 0;
       right->hiPoint->x = right->start->x + t * right->DX;
       right->hiPoint->y = right->start->y + t * right->DY;
       changed |= CorrectForNewStart(upper);
@@ -1094,6 +1148,7 @@ static int AdjustEndPoints(trans_t *left, trans_t *right, poly_t *upper, poly_t 
     if (t > left->lo)
     {
       left->lo = t;
+      left->loPoint->exact = 0;
       left->loPoint->x = left->start->x + t * left->DX;
       left->loPoint->y = left->start->y + t * left->DY;
       changed |= CorrectForNewEnd(upper);
@@ -1283,7 +1338,7 @@ static int DivideRegion(ctx_t *c, trans_t *src, trans_t *tgt)
   num_t num = tgt->DX * (src->start->y - tgt->start->y) - tgt->DY * (src->start->x - tgt->start->x);
   num_t det = src->DX * tgt->DY - src->DY * tgt->DX;
   num_t t;
-  pt_t cross;
+  pt_t cross = {0};
   trans_t newSrc;
   int vis;
 
@@ -1366,8 +1421,8 @@ static INLINE_G double ShadowMinCross(double dx, double dy, double ox, double oy
 static INLINE_G int WallShadowsPortalBox(const solid_t *w, const trans_t *t,
                                        const shadow_box_t *b)
 {
-  double ax = (double) t->start->x, ay = (double) t->start->y;
-  double bx = (double) t->end->x,   by = (double) t->end->y;
+  double ax = t->start->cached_x, ay = t->start->cached_y;
+  double bx = t->end->cached_x,   by = t->end->cached_y;
   double dx = w->x2 - w->x1, dy = w->y2 - w->y1;
   double side = dx*(ay-w->y1) - dy*(ax-w->x1);
   double sign = side > 0 ? 1.0 : -1.0;
@@ -2045,6 +2100,9 @@ static void BuildTable(void)
         exact_projection = 0;
       pts[num_pts].x = (num_t) sorted[i].x;
       pts[num_pts].y = (num_t) sorted[i].y;
+      pts[num_pts].cached_x = x;
+      pts[num_pts].cached_y = y;
+      pts[num_pts].exact = exact_projection;
       num_pts++;
     }
     end_pt[sorted[i].slot] = &pts[num_pts - 1];

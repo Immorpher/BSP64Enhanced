@@ -1226,15 +1226,15 @@ static void ReportOverflows(boolean_g hard)
   if (hard)
   {
     PrintMsg(
-      "ERRORS.  The following levels failed to be built, and won't\n"
-      "work in any Doom port (and may even crash it).\n\n"
+      "ERRORS.  The following levels exceed the supported Doom 64\n"
+      "map format limits. Do not use these maps in-game.\n\n"
     );
   }
   else  // soft
   {
     PrintMsg(
-      "POTENTIAL FAILURES.  The following levels should work in a\n"
-      "modern Doom port, but may fail (or even crash) in older ports.\n\n"
+      "POTENTIAL FAILURES.  The following levels exceed original Doom 64\n"
+      "limits. Newer engines may tolerate them, but compatibility is not guaranteed.\n\n"
     );
   }
 

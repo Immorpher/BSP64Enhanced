@@ -315,72 +315,117 @@ build_result_t CheckBuildInfo(build_options_t *info,
 
 /* ----- build nodes for a single level --------------------------- */
 
-// Builds the level once with the given cost preset.  When 'final' is
-// FALSE nothing is written: the estimated size of the tree dependent
-// lumps is returned in *score instead.
-static build_result_t BuildLevelOnce(int preset, int final, long *score)
+// Build a candidate tree, leaving its level data live for scoring/saving.
+// Temporary spatial structures and cuts are not part of the finished tree.
+static build_result_t BuildLevelTree(int preset, node_t **root)
 {
   superblock_t *seg_list;
   bbox_t seg_bbox;
-  node_t *root_node;
   subsec_t *root_sub;
-
   build_result_t ret;
 
-  trial_mute = (final ? 0 : 1);
-
   ProgressStart(1000);
-
   cur_state->build_pos = 0;
 
   LoadLevel();
-
   InitBlockmap();
-
   SetCostPreset(preset);
 
-  // create initial segs
   seg_list = CreateSegs();
-
   FindLimits(seg_list, &seg_bbox);
-
-  // recursively create nodes
-  ret = BuildNodes(seg_list, &root_node, &root_sub, 0, &seg_bbox);
+  ret = BuildNodes(seg_list, root, &root_sub, 0, &seg_bbox);
   FreeSuper(seg_list);
 
   if (ret == BUILD_OK)
   {
-    ClockwiseBspTree(root_node);
-    CompactBspTree(root_node);
-
+    ClockwiseBspTree(*root);
+    CompactBspTree(*root);
     if (cur_info->n64)
       N64FixLeafOrigins();
+  }
 
-    if (! final)
+  FreeQuickAllocCuts();
+  FreeQuickAllocSupers();
+  return ret;
+}
+
+static build_result_t FinishLevelTree(node_t *root)
+{
+  PrintVerbose("Built %d NODES, %d SSECTORS, %d SEGS, %d VERTEXES\n",
+      num_nodes, num_subsecs, num_segs, num_vertices);
+
+  if (root)
+    PrintVerbose("Heights of left and right subtrees = (%d,%d)\n",
+        ComputeBspHeight(root->r.node), ComputeBspHeight(root->l.node));
+
+  SaveLevel(root);
+  return FalseSurfaceBuild();
+}
+
+static build_result_t BuildLevelOnce(int preset)
+{
+  node_t *root;
+  build_result_t ret = BuildLevelTree(preset, &root);
+  if (ret == BUILD_OK)
+    ret = FinishLevelTree(root);
+  FreeLevel();
+  return ret;
+}
+
+// Keep exactly the same scoring and tie-breaking as the old trials,
+// but transfer the complete winner to the output stage. InitBlockmap()
+// runs before any preset-dependent splits, so all candidates share the
+// same initial grid (including those which generate N64 helper lines).
+static build_result_t BuildLevelTrials(int last)
+{
+  level_snapshot_t *winner = NULL;
+  trial_log_t *winner_log = NULL;
+  node_t *winner_root = NULL;
+  long best_score = 0;
+  int i;
+  build_result_t ret = BUILD_OK;
+
+  for (i = 1; i <= last; i++)
+  {
+    node_t *root;
+    trial_log_t *log;
+    long score;
+
+    BeginTrialLog();
+    ret = BuildLevelTree(i, &root);
+    log = EndTrialLog();
+
+    if (ret != BUILD_OK)
     {
-      *score = ComputeTreeScore();
+      FinishTrialLog(log, FALSE);
+      FreeLevel();
+      break;
+    }
+
+    score = ComputeTreeScore();
+    if (!winner || score < best_score)
+    {
+      RetainLevel(&winner);
+      FinishTrialLog(winner_log, FALSE);
+      winner_root = root;
+      winner_log = log;
+      best_score = score;
     }
     else
     {
-      PrintVerbose("Built %d NODES, %d SSECTORS, %d SEGS, %d VERTEXES\n",
-          num_nodes, num_subsecs, num_segs, num_vertices);
-
-      if (root_node)
-        PrintVerbose("Heights of left and right subtrees = (%d,%d)\n",
-            ComputeBspHeight(root_node->r.node),
-            ComputeBspHeight(root_node->l.node));
-
-      SaveLevel(root_node);
-      ret = FalseSurfaceBuild();
+      FinishTrialLog(log, FALSE);
+      FreeLevel();
     }
   }
 
-  FreeLevel();
-  FreeQuickAllocCuts();
-  FreeQuickAllocSupers();
-
-  trial_mute = 0;
-
+  if (winner)
+  {
+    RestoreLevel(&winner);
+    FinishTrialLog(winner_log, ret == BUILD_OK);
+    if (ret == BUILD_OK)
+      ret = FinishLevelTree(winner_root);
+    FreeLevel();
+  }
   return ret;
 }
 
@@ -400,12 +445,11 @@ static build_result_t HandleLevel(void)
 
   // Unless the user picked a split cost with -c (or asked for -fast or
   // -notrials), the tree is built with the trial cost presets, and the
-  // preset which yields the smallest VERTEXES + SEGS + SSECTORS + NODES +
-  // LEAFS is used for the real build.
+  // preset with the best tree-dependent lump score is retained for output.
   if (! cur_info->no_trials && ! cur_info->factor_given && ! cur_info->fast)
   {
     const lump_t *lines = FindLevelLump("LINEDEFS");
-    int num_lines = lines ? (lines->length / 16) : 0;
+    int num_lines = lines ? (lines->length / sizeof(raw_linedef_t)) : 0;
     int last = (num_lines > TRIALS_LINEDEF_LIMIT) ? 1 : (NUM_COST_PRESETS - 1);
 
     best_preset = 1;
@@ -416,32 +460,7 @@ static build_result_t HandleLevel(void)
 #endif
 
     if (last > 1)
-    {
-      long best_score = 0;
-      int i;
-
-      int saved_small = cur_state->total_small_warn;
-      int saved_big   = cur_state->total_big_warn;
-
-      for (i=1; i <= last; i++)
-      {
-        long score = 0;
-
-        ret = BuildLevelOnce(i, FALSE, &score);
-
-        if (ret != BUILD_OK)
-          return ret;
-
-        if (i == 1 || score < best_score)
-        {
-          best_score  = score;
-          best_preset = i;
-        }
-      }
-
-      cur_state->total_small_warn = saved_small;
-      cur_state->total_big_warn   = saved_big;
-    }
+      return BuildLevelTrials(last);
   }
 
 #ifdef BSP_TUNING
@@ -449,7 +468,7 @@ static build_result_t HandleLevel(void)
     best_preset = atoi(getenv("BSP_ONLY"));
 #endif
 
-  return BuildLevelOnce(best_preset, TRUE, NULL);
+  return BuildLevelOnce(best_preset);
 }
 
 

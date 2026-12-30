@@ -18,7 +18,7 @@
 //
 //------------------------------------------------------------------------
 //
-//  ZDBSP format support based on code (C) 2002,2003 Randy Heit
+//  Portions based on ZDBSP code (C) 2002,2003 Randy Heit
 // 
 //------------------------------------------------------------------------
 
@@ -1033,6 +1033,73 @@ void FreeLevel(void)
   FreeSubsecs();
   FreeNodeBlocks();
   FreeWallTipBlocks();
+  num_complete_seg = 0;
+}
+
+// A trial owns every array and pool in its level. Move ownership as a
+// unit: segs, tips, nodes and source records contain pointers into one
+// another, so none of the pointed-to records can be copied or relocated.
+// Only a completed trial can be retained (temporary cuts/superblocks
+// have already been released). The THINGS pointer borrows the immutable
+// input lump, whose lifetime covers all trials.
+#define LEVEL_SNAPSHOT_FIELDS(X) \
+  X(vertex_t **, lev_vertices) \
+  X(linedef_t **, lev_linedefs) \
+  X(sidedef_t **, lev_sidedefs) \
+  X(sector_t **, lev_sectors) \
+  X(const raw_thing_t *, level_things) \
+  X(seg_t **, segs) \
+  X(subsec_t **, subsecs) \
+  X(SegBlock *, SegBlocks) \
+  X(SubsecBlock *, SubsecBlocks) \
+  X(NodeBlock *, NodeBlocks) \
+  X(WallTipBlock *, WallTipBlocks) \
+  X(int, num_vertices) \
+  X(int, num_linedefs) \
+  X(int, num_sidedefs) \
+  X(int, num_sectors) \
+  X(int, num_things) \
+  X(int, num_segs) \
+  X(int, num_subsecs) \
+  X(int, num_nodes) \
+  X(int, num_wall_tips) \
+  X(int, num_complete_seg)
+
+struct level_snapshot_s
+{
+#define FIELD(type, name) type name;
+  LEVEL_SNAPSHOT_FIELDS(FIELD)
+#undef FIELD
+};
+
+static void SwapLevel(level_snapshot_t *snapshot)
+{
+#define SWAP(type, name) { type old = name; name = snapshot->name; snapshot->name = old; }
+  LEVEL_SNAPSHOT_FIELDS(SWAP)
+#undef SWAP
+}
+#undef LEVEL_SNAPSHOT_FIELDS
+
+// Retain the active trial, replacing and freeing the previous winner.
+// The active level is empty on return, ready for another LoadLevel().
+void RetainLevel(level_snapshot_t **snapshot)
+{
+  if (!*snapshot)
+    *snapshot = UtilCalloc(sizeof(**snapshot));
+
+  SwapLevel(*snapshot);
+  FreeLevel();
+}
+
+// Restore the winner into an empty active level and release the holder.
+void RestoreLevel(level_snapshot_t **snapshot)
+{
+  assert(*snapshot && !lev_vertices && !lev_linedefs && !lev_sidedefs &&
+      !lev_sectors && !segs && !subsecs && !NodeBlocks && !WallTipBlocks &&
+      !SegBlocks && !SubsecBlocks);
+  SwapLevel(*snapshot);
+  UtilFree(*snapshot);
+  *snapshot = NULL;
 }
 
 //

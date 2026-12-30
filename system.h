@@ -50,8 +50,11 @@ void FatalError(const char *str, ...) GCCATTR((format (printf, 1, 2), noreturn))
 void InternalError(const char *str, ...) GCCATTR((format (printf, 1, 2), noreturn));
 
 // display normal messages & warnings to the screen
-// non-zero while trial builds run: suppresses messages and warnings
-extern int trial_mute;
+// Keep a trial's diagnostics private until it is selected for output.
+typedef struct trial_log_s trial_log_t;
+void BeginTrialLog(void);
+trial_log_t *EndTrialLog(void);
+void FinishTrialLog(trial_log_t *log, int replay);
 
 void PrintMsg(const char *str, ...) GCCATTR((format (printf, 1, 2)));
 void PrintVerbose(const char *str, ...) GCCATTR((format (printf, 1, 2)));
