@@ -41,7 +41,7 @@ typedef struct {
     int *slide_angles; /* temporary loader-angle bookkeeping */
     int *blank_helper_side; /* generated inert blank side per sector (+1) */
     int reused_helper_sides;
-    void *compact_work; /* late generated-sector consolidation scratch */
+    void *compact_work; /* late bake consolidation and automap scratch */
     int *anchor_seg; /* owner -> shared, non-rendering ownership SEG + 1 */
     int reused_anchor_segs;
     int *borrowed_grid_seg; /* old SEG index -> private non-wall ownership copy + 1 */
@@ -114,6 +114,7 @@ void FSBuildTree(FS *ctx);
 /* Final native output cleanup (false_surface_compact.c). */
 void FSSuppressFlats(FS *ctx);
 void FSCompactHelpers(FS *ctx);
+void FSPrepareAutomap(FS *ctx);
 
 /* Hot path: keep coordinate decoding inline when walking polygon edges. */
 static inline Point FSPoint(FS *ctx,int i) {

@@ -102,6 +102,7 @@ static void compile(FS *ctx,lump_t *meta) {
     }
     FSBuildTree(ctx);
     FSCompactHelpers(ctx);
+    FSPrepareAutomap(ctx);
     reject=FSInput(ctx,"REJECT",1,&oldreject);
     {size_t reject_bytes=D64RejectBytes(ctx->sec.n);int a,b;
      ctx->reject=FSAlloc(ctx,reject_bytes);
