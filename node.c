@@ -847,7 +847,7 @@ static void DebugShowSegs(superblock_t *seg_list)
  */
 static double N64FixedWorld(double value)
 {
-  return floor(value * 65536.0 + 0.5) / 65536.0;
+  return floor(value * D64_FIXED_SCALE + 0.5) / D64_FIXED_SCALE;
 }
 
 static void N64CountSegs(superblock_t *block, int *count)
@@ -1101,7 +1101,7 @@ static boolean_g N64SubsecFits(superblock_t *block, boolean_g *bad_x,
          vertices can leave such a bend after a split), not a concave corner. */
       double span = sqrt((c->x - a->x) * (c->x - a->x) +
                          (c->y - a->y) * (c->y - a->y));
-      double tol = MAX(1.0 / 65536.0, span * DIST_EPSILON);
+      double tol = MAX(1.0 / D64_FIXED_SCALE, span * DIST_EPSILON);
       int this_sign = (cross > tol) ? 1 :
                       (cross < -tol) ? -1 : 0;
       if (this_sign != 0)

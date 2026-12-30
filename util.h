@@ -50,6 +50,18 @@ static inline int UtilComponentRoot(int *parent, int i)
   return i;
 }
 
+// Hash encoded vertex coordinates for both native and ENHANCED vertex
+// deduplication. Mix the high bits because whole coordinates have zero
+// fractional bits; callers own their table size and collision probing.
+static inline unsigned UtilVertexHash(sint32_g x, sint32_g y)
+{
+  unsigned h = (uint32_g)x * 2654435761u ^ (uint32_g)y * 2246822519u;
+  h ^= h >> 16;
+  h *= 0x7feb352du;
+  h ^= h >> 15;
+  return h;
+}
+
 /* ----- function prototypes ---------------------------- */
 
 // allocate and clear some memory.  guaranteed not to fail.

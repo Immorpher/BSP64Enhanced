@@ -72,9 +72,6 @@
 #include "wad.h"
 
 
-#define SPECIAL_BLIND  999   // sector special: hide from / to everything
-
-
 #ifndef REJECT_NUM
 #define REJECT_NUM long double
 #endif
@@ -1850,7 +1847,7 @@ static int MakeLineOrder(const sec_info_t *order, int **sec_lines,
 static int AllowGraphInference(int sec)
 {
   sector_t *s = LookupSector(sec);
-  return s->tag == 0 && s->special != SPECIAL_BLIND &&
+  return s->tag == 0 && s->special != SECTORSPECIAL_BLIND &&
       !s->warned_unclosed && !EnhancedBlind(sec);
 }
 
@@ -2334,7 +2331,7 @@ static void RebuildReject(size_t reject_size)
   {
     sector_t *vs = LookupSector(view);
 
-    if (vs->special != SPECIAL_BLIND && !EnhancedBlind(view)) continue;
+    if (vs->special != SECTORSPECIAL_BLIND && !EnhancedBlind(view)) continue;
 
     for (target = 0; target < rej_sectors; target++)
     {
@@ -2375,7 +2372,7 @@ static void RebuildReject(size_t reject_size)
 // wrong-sized table: its bit indices would not match the current sectors.
 void PutReject(void)
 {
-  size_t reject_size = ((size_t)num_sectors * num_sectors + 7) / 8;
+  size_t reject_size = D64RejectBytes(num_sectors);
 
   if (cur_info->no_reject)
   {

@@ -24,10 +24,8 @@
 #include <sys/stat.h>
 #endif
 
-#define BLANK 58801
-#define NONE 111
-#define FS_LIQUID 0x0004u
 #define MAX_POLY 256
+#define VERTEX_HASH_CAPACITY 65536u
 /* Legacy FS2 maps which lack a clip record keep the original 8-unit grid. */
 #define LEGACY_DENSITY 5
 static unsigned char *clip_top, *clip_bottom, *blind_sector, *noflats_sector, *line_options;
@@ -55,11 +53,7 @@ int EnhancedNoBsp(int line) {
 int EnhancedNoFlats(int sector) {
     return sector>=0 && sector<metadata_sectors && noflats_sector[sector];
 }
-#define NIL 65535
-#define LEAF 32768
-#define MAX_RECORDS 65534
 
-#define FS_WALL_SCROLL (LINEFLAG_SCROLL_LEFT|LINEFLAG_SCROLL_RIGHT|LINEFLAG_SCROLL_UP|LINEFLAG_SCROLL_DOWN)
 
 /* Carry the entire authored linedef property record, not a rendering
  * whitelist. Pack flags in their original native bit positions and keep
@@ -175,11 +169,11 @@ static void *checked(size_t n) { void *p=calloc(n?n:1,1); if(!p) fail("out of me
  * not by an arbitrary eight-layer limit. Keep allocations owned by ctx
  * so the longjmp error path can release partially built maps. */
 static void *grow_refs(void *p,int *capacity,int n,size_t item) {
-    if(n>=MAX_RECORDS)fail("too many relationships for native map format");
+    if(n>=D64_UNSIGNED_RECORD_LIMIT)fail("too many relationships for native map format");
     if(n<*capacity)return p;
     int next=*capacity?*capacity*2:4;
     void *q;
-    if(next>MAX_RECORDS)next=MAX_RECORDS;
+    if(next>D64_UNSIGNED_RECORD_LIMIT)next=D64_UNSIGNED_RECORD_LIMIT;
     q=realloc(p,(size_t)next*item);
     if(!q)fail("out of memory growing surface relationships");
     *capacity=next;
@@ -217,7 +211,7 @@ static int plane_cmp(const void *a,const void *b) {
 }
 static int sideowner(raw_linedef_t l,int flip) {
     int s=flip?l.sidedef2:l.sidedef1;
-    if(s==NIL)return -1;
+    if(s==D64_NO_INDEX)return -1;
     if(s>=ctx->side.n)fail("invalid sidedef index");
     if(AT(ctx->side,raw_sidedef_t,s).sector>=ctx->sec.n)fail("invalid sidedef sector index");
     return AT(ctx->side,raw_sidedef_t,s).sector;
@@ -303,7 +297,7 @@ static void init_fs2(void) {
     ctx->parent=checked((size_t)ctx->oldsecs*sizeof(int));
     ctx->source_to_line=checked((size_t)ctx->origlines*sizeof(int));
     ctx->wallhead=checked((size_t)ctx->oldlines*sizeof(int));
-    init(&ctx->wallrefs,sizeof(WallRef),MAX_RECORDS);
+    init(&ctx->wallrefs,sizeof(WallRef),D64_UNSIGNED_RECORD_LIMIT);
     for(i=0;i<ctx->oldsecs;i++)ctx->parent[i]=i;
     for(i=0;i<ctx->origlines;i++)ctx->source_to_line[i]=-1;
     for(i=0;i<ctx->oldlines;i++){
@@ -456,7 +450,6 @@ static void parse_fs2(lump_t *meta) {
 }
 static int minheight(int a,int b){return a<b?a:b;}
 static int maxheight(int a,int b){return a>b?a:b;}
-static int visible_texture(int tex){return tex!=BLANK&&tex!=NONE;}
 /* Decide whether a side's source sector actually supplies an adjacent
  * volume, or is a legacy equal-range companion control. Prefer identity
  * over heights, so intersecting volumes do not steal each other's walls. */
@@ -468,7 +461,7 @@ static int donor_side(int k,int flip,raw_sidedef_t *style) {
     WallRef r=AT(ctx->wallrefs,WallRef,k);
     raw_linedef_t l=ctx->author_lines[r.donor];
     int si=flip?l.sidedef2:l.sidedef1;
-    if(si==NIL)return 0;
+    if(si==D64_NO_INDEX)return 0;
     if(si>=ctx->origsides)fail("invalid wall donor sidedef");
     *style=ctx->author_sides[si];
     if(style->sector>=ctx->origsecs)fail("invalid wall donor sector");
@@ -478,8 +471,8 @@ static int donor_side(int k,int flip,raw_sidedef_t *style) {
  * wall styles use upper/lower slots. A real cap-owned control can use both.
  * Do not let standalone middle-only bands replace an entire native span. */
 static int explicit_band(int li,raw_sidedef_t s) {
-    return !volume_material(li,s.sector)&&visible_texture(s.mid_index)&&
-        !visible_texture(s.lower_index)&&!visible_texture(s.upper_index);
+    return !volume_material(li,s.sector)&&D64TextureVisible(s.mid_index)&&
+        !D64TextureVisible(s.lower_index)&&!D64TextureVisible(s.upper_index);
 }
 static void find_mixed_bands(void) {
     int i,flip,k;
@@ -521,14 +514,14 @@ static void find_mixed_bands(void) {
    selects the existing render wall band. Do not stretch a partial interval
    or select between competing donors silently. Absent sides are skipped. */
 static unsigned native_wall_scroll(int line,int flip) {
-    return flip?0:AT(ctx->line,raw_linedef_t,line).renderflags&FS_WALL_SCROLL;
+    return flip?0:AT(ctx->line,raw_linedef_t,line).renderflags&LINEFLAG_SCROLL_MASK;
 }
 /* Reconstructed native walls must keep the original material flags,
  * not force interpolation on walls explicitly authored without gradients.
  * Scrolling still belongs only to the source front sidedef. */
 static WallMaterial native_wall_material(int line,int flip) {
     raw_linedef_t l=AT(ctx->line,raw_linedef_t,line);
-    if(flip)l.renderflags&=~FS_WALL_SCROLL;
+    if(flip)l.renderflags&=~LINEFLAG_SCROLL_MASK;
     return donor_wall_material(l);
 }
 static raw_sidedef_t wall_style(int line,int flip,int lo,int hi,raw_sidedef_t fallback,WallMaterial *material) {
@@ -540,7 +533,7 @@ static raw_sidedef_t wall_style(int line,int flip,int lo,int hi,raw_sidedef_t fa
         raw_linedef_t l=ctx->author_lines[r->donor];
         int side=flip?l.sidedef2:l.sidedef1;
         raw_sidedef_t s;raw_sector_t range;
-        if(side==NIL)continue;
+        if(side==D64_NO_INDEX)continue;
         if(side>=ctx->origsides)fail("wall donor has invalid sidedef");
         s=ctx->author_sides[side];
         if(s.sector>=ctx->origsecs)fail("wall donor has invalid sector");
@@ -560,19 +553,16 @@ static raw_sidedef_t wall_style(int line,int flip,int lo,int hi,raw_sidedef_t fa
 }
 
 static unsigned vertex_slot(raw_vertex_t v) {
-    unsigned slot=((uint32_t)v.x * 2654435761u ^ (uint32_t)v.y * 2246822519u);
-    /* Fixed-point integer map coordinates have zero low bits; mix high bits. */
-    slot ^= slot >> 16; slot *= 0x7feb352du; slot ^= slot >> 15;
-    slot &= 65535u;
+    unsigned slot=UtilVertexHash(v.x,v.y)&(VERTEX_HASH_CAPACITY-1);
     while(ctx->vertexhash[slot]){
         raw_vertex_t old=AT(ctx->vert,raw_vertex_t,ctx->vertexhash[slot]-1);
         if(old.x==v.x&&old.y==v.y)break;
-        slot=(slot+1)&65535u;
+        slot=(slot+1)&(VERTEX_HASH_CAPACITY-1);
     }
     return slot;
 }
 static int vertex(Point p) {
-    raw_vertex_t v; int i; unsigned slot; double xx=p.x*65536.,yy=p.y*65536.;
+    raw_vertex_t v; int i; unsigned slot; double xx=p.x*D64_FIXED_SCALE,yy=p.y*D64_FIXED_SCALE;
     if(xx<INT32_MIN||xx>INT32_MAX||yy<INT32_MIN||yy>INT32_MAX)fail("vertex outside fixed-point range");
     v.x=(int32_t)llround(xx);v.y=(int32_t)llround(yy);
     slot=vertex_slot(v);
@@ -582,7 +572,7 @@ static int vertex(Point p) {
 static Point point(int i) {
     raw_vertex_t v;
     if(i>=ctx->vert.n)fail("invalid vertex");
-    v=AT(ctx->vert,raw_vertex_t,i);return (Point){v.x/65536.,v.y/65536.};
+    v=AT(ctx->vert,raw_vertex_t,i);return (Point){v.x/D64_FIXED_SCALE,v.y/D64_FIXED_SCALE};
 }
 static int sector(int templ,int f,int c,int ft,int ct) {
     raw_sector_t s=AT(ctx->sec,raw_sector_t,templ);
@@ -591,7 +581,7 @@ static int sector(int templ,int f,int c,int ft,int ct) {
        blank helper floor. The engine draws floorpic+1 before floorpic for
        liquids: BLANK+1 is a real unrelated texture, not a blank surface.
        Do not let underside or wall-only leaves introduce that extra plane. */
-    if(!visible_texture(ft))s.flag &= ~FS_LIQUID;
+    if(!D64TextureVisible(ft))s.flag &= ~SECTORFLAG_LIQUID;
     ctx->sector_source[ctx->sec.n]=ctx->sector_source[templ];
     return append(&ctx->sec,&s);
 }
@@ -609,9 +599,9 @@ static int surface_ceiling_sector(int donor,int f,int c,int ft,int ct) {
 static int shared_surface_sector(int donor,int f,int c,int ft,int ct,
                                  int ceiling_donor,int *extra) {
     *extra=-1;
-    if(visible_texture(ct)) {
-        *extra=sector(ceiling_donor,f,c,BLANK,ct);
-        ct=BLANK;
+    if(D64TextureVisible(ct)) {
+        *extra=sector(ceiling_donor,f,c,D64_TEXHASH_BLANK,ct);
+        ct=D64_TEXHASH_BLANK;
     }
     return sector(donor,f,c,ft,ct);
 }
@@ -624,7 +614,7 @@ static int blank_helper_side(raw_sidedef_t s) {
     return *entry-1;
 }
 static int newline(int a,int b,int front,int back,raw_sidedef_t s,int noocc,WallMaterial material) {
-    raw_sidedef_t t={0,0,BLANK,BLANK,NONE,0};
+    raw_sidedef_t t={0,0,D64_TEXHASH_BLANK,D64_TEXHASH_BLANK,D64_TEXHASH_MISSING,0};
     raw_linedef_t l={0};s.sector=front;t.sector=back;
     l.start=a;l.end=b;
     /* These generated lines really have two sidedefs, and must remain
@@ -652,7 +642,7 @@ static int newline(int a,int b,int front,int back,raw_sidedef_t s,int noocc,Wall
     return append(&ctx->line,&l);
 }
 static int anchor(int owner) {
-    raw_sidedef_t s={0,0,BLANK,BLANK,NONE,0};
+    raw_sidedef_t s={0,0,D64_TEXHASH_BLANK,D64_TEXHASH_BLANK,D64_TEXHASH_MISSING,0};
     if(ctx->anchor[owner]<0)
         ctx->anchor[owner]=newline(ctx->anchor_v1,ctx->anchor_v2,owner,owner,s,
             ctx->paired_cap_sector[owner],0);
@@ -660,7 +650,7 @@ static int anchor(int owner) {
 }
 static void addwall(int li,int side,int owner,int back,raw_sidedef_t s,int noocc,WallMaterial material) {
     raw_linedef_t l=AT(ctx->line,raw_linedef_t,li);Wall w;
-    s.mid_index=NONE;
+    s.mid_index=D64_TEXHASH_MISSING;
     w.line=newline(side?l.end:l.start,side?l.start:l.end,owner,back,s,noocc,material);
     w.owner=owner;w.source=li;w.side=side;w.standalone=0;w.covered=0;w.covered_length=0;
     append(&ctx->walls,&w);
@@ -670,9 +660,9 @@ static void addwall(int li,int side,int owner,int back,raw_sidedef_t s,int noocc
 static void add_band(int li,int flip,int lo,int hi,int ceiling,raw_sidedef_t style,WallMaterial material) {
     int lower,upper;
     if(lo>=hi)return;
-    lower=sector(style.sector,lo,ceiling,BLANK,BLANK);
-    upper=sector(style.sector,hi,ceiling,BLANK,BLANK);
-    style.upper_index=BLANK;
+    lower=sector(style.sector,lo,ceiling,D64_TEXHASH_BLANK,D64_TEXHASH_BLANK);
+    upper=sector(style.sector,hi,ceiling,D64_TEXHASH_BLANK,D64_TEXHASH_BLANK);
+    style.upper_index=D64_TEXHASH_BLANK;
     addwall(li,flip,lower,upper,style,1,material);
     AT(ctx->walls,Wall,ctx->walls.n-1).standalone=1;
 }
@@ -682,14 +672,14 @@ static void add_band(int li,int flip,int lo,int hi,int ceiling,raw_sidedef_t sty
 static void native_middle_band(int li,int flip,int lo,int hi,raw_sidedef_t style,WallMaterial material) {
     raw_linedef_t src=AT(ctx->line,raw_linedef_t,li),l={0};
     Wall w={0};
-    int local=sector(style.sector,lo,hi,BLANK,BLANK);
+    int local=sector(style.sector,lo,hi,D64_TEXHASH_BLANK,D64_TEXHASH_BLANK);
     l.start=flip?src.end:src.start;l.end=flip?src.start:src.end;
     l.flags=((uint16_t)material&~LINEFLAG_TWO_SIDED)|LINEFLAG_NO_OCCLUSION;
     l.renderflags=(uint8_t)(material>>16);
     l.textureflags=(uint8_t)(material>>24)|LINEFLAG_NO_BLOCKMAP;
     l.type=(uint8_t)(material>>32);l.usetype=(uint8_t)(material>>40);l.tag=(uint16_t)(material>>48);
-    style.sector=local;style.upper_index=BLANK;style.lower_index=BLANK;
-    l.sidedef1=append(&ctx->side,&style);l.sidedef2=NIL;
+    style.sector=local;style.upper_index=D64_TEXHASH_BLANK;style.lower_index=D64_TEXHASH_BLANK;
+    l.sidedef1=append(&ctx->side,&style);l.sidedef2=D64_NO_INDEX;
     w.line=append(&ctx->line,&l);w.owner=local;w.source=li;w.side=flip;w.standalone=1;
     append(&ctx->walls,&w);
 }
@@ -702,18 +692,18 @@ static void blank_physical_slot(int li,int flip,int slot) {
     raw_sidedef_t sd;
     if(alias>=0)l=AT(ctx->line,raw_linedef_t,alias);
     si=flip?l.sidedef2:l.sidedef1;
-    if(si==NIL)return;
+    if(si==D64_NO_INDEX)return;
     sd=AT(ctx->side,raw_sidedef_t,si);
-    if(slot==0)sd.mid_index=BLANK;
-    else if(slot==1)sd.lower_index=BLANK;
-    else sd.upper_index=BLANK;
+    if(slot==0)sd.mid_index=D64_TEXHASH_BLANK;
+    else if(slot==1)sd.lower_index=D64_TEXHASH_BLANK;
+    else sd.upper_index=D64_TEXHASH_BLANK;
     si=append(&ctx->side,&sd);
     if(flip)l.sidedef2=si;else l.sidedef1=si;
     l.flags|=LINEFLAG_NO_OCCLUSION;
     l.textureflags|=LINEFLAG_NO_BLOCKMAP;
     /* If the alias shares the original front side, let only the physical
        line advance its offsets. If the front was cloned, animate it too. */
-    l.renderflags&=~FS_WALL_SCROLL;
+    l.renderflags&=~LINEFLAG_SCROLL_MASK;
     if(l.sidedef1!=AT(ctx->line,raw_linedef_t,li).sidedef1)
         l.renderflags|=native_wall_scroll(li,0);
     if(alias>=0)AT(ctx->line,raw_linedef_t,alias)=l;
@@ -729,24 +719,24 @@ static void native_band_backing(int li,int flip,int own,int opp,raw_sidedef_t st
     raw_sector_t room=AT(ctx->sec,raw_sector_t,own);
     WallMaterial material=native_wall_material(li,flip);
     if(opp<0) {
-        if(!visible_texture(style.mid_index))return;
+        if(!D64TextureVisible(style.mid_index))return;
         native_middle_band(li,flip,room.floor_h,room.ceil_h,style,material);
         blank_physical_slot(li,flip,0);
         return;
     }
-    if(!visible_texture(style.upper_index)&&!visible_texture(style.lower_index)&&
-       !(visible_texture(style.mid_index)&&(material&LINEFLAG_RENDER_MIDDLE)))return;
+    if(!D64TextureVisible(style.upper_index)&&!D64TextureVisible(style.lower_index)&&
+       !(D64TextureVisible(style.mid_index)&&(material&LINEFLAG_RENDER_MIDDLE)))return;
     {
-        int local=sector(own,room.floor_h,room.ceil_h,BLANK,BLANK);
+        int local=sector(own,room.floor_h,room.ceil_h,D64_TEXHASH_BLANK,D64_TEXHASH_BLANK);
         Wall w={0};
         w.line=newline(flip?src.end:src.start,flip?src.start:src.end,local,opp,style,1,material);
         w.owner=local;w.source=li;w.side=flip;w.standalone=1;
         append(&ctx->walls,&w);
         /* Render the native side once, in the backing leaf. Retain all
          * original sidedefs, flags, action and tag in the physical map. */
-        if(visible_texture(style.lower_index))blank_physical_slot(li,flip,1);
-        if(visible_texture(style.upper_index))blank_physical_slot(li,flip,2);
-        if(visible_texture(style.mid_index)&&(material&LINEFLAG_RENDER_MIDDLE))
+        if(D64TextureVisible(style.lower_index))blank_physical_slot(li,flip,1);
+        if(D64TextureVisible(style.upper_index))blank_physical_slot(li,flip,2);
+        if(D64TextureVisible(style.mid_index)&&(material&LINEFLAG_RENDER_MIDDLE))
             blank_physical_slot(li,flip,0);
     }
 }
@@ -768,7 +758,7 @@ static void native_span(int li,int flip,int lo,int hi,int ceiling,int slot,
     }
     if(lo>=hi)return;
     tex=slot==0?source_side.mid_index:slot==1?source_side.lower_index:source_side.upper_index;
-    if(tex==BLANK||tex==NONE)return;
+    if(!D64TextureVisible(tex))return;
     for(j=first;j<last;j++){
         Wall w=AT(ctx->walls,Wall,j);
         raw_linedef_t l=AT(ctx->line,raw_linedef_t,w.line);
@@ -794,8 +784,8 @@ static void volume_solid_wall(int li,int flip,int owner) {
     raw_sidedef_t side=AT(ctx->side,raw_sidedef_t,si);
     raw_sector_t room=AT(ctx->sec,raw_sector_t,owner);
     Wall w={0};
-    if(ctx->physical_alias[li]>=0||side.mid_index==BLANK||side.mid_index==NONE)return;
-    local=sector(owner,room.floor_h,room.ceil_h,BLANK,BLANK);
+    if(ctx->physical_alias[li]>=0||!D64TextureVisible(side.mid_index))return;
+    local=sector(owner,room.floor_h,room.ceil_h,D64_TEXHASH_BLANK,D64_TEXHASH_BLANK);
     l.start=flip?l.end:l.start;
     l.end=flip?AT(ctx->line,raw_linedef_t,li).start:l.end;
     l.flags&=~LINEFLAG_TWO_SIDED;
@@ -804,8 +794,8 @@ static void volume_solid_wall(int li,int flip,int owner) {
      * is visited. Keep the authored wall and its flags unchanged. */
     l.flags|=LINEFLAG_NO_OCCLUSION;
     l.textureflags|=LINEFLAG_NO_BLOCKMAP;
-    if(flip)l.renderflags&=~FS_WALL_SCROLL;
-    side.sector=local;l.sidedef1=append(&ctx->side,&side);l.sidedef2=NIL;
+    if(flip)l.renderflags&=~LINEFLAG_SCROLL_MASK;
+    side.sector=local;l.sidedef1=append(&ctx->side,&side);l.sidedef2=D64_NO_INDEX;
     w.line=append(&ctx->line,&l);w.owner=local;w.source=li;w.side=flip;w.standalone=1;
     append(&ctx->walls,&w);
     blank_physical_slot(li,flip,0);
@@ -832,14 +822,14 @@ static int volume_style(int li,int flip,Volume v,raw_sidedef_t *style,WallMateri
             }
             if(v.lo>=v.hi){r->used=1;r->handled|=1u<<flip;continue;}
             found=1;
-            int uses_middle=!visible_texture(sd.lower_index);
+            int uses_middle=!D64TextureVisible(sd.lower_index);
             if(uses_middle)sd.lower_index=sd.mid_index;
-            if(!visible_texture(sd.lower_index)){
+            if(!D64TextureVisible(sd.lower_index)){
                 r->used=1;r->handled|=1u<<flip;
                 continue;
             }
             if(chosen>=0)continue; /* most recent matching cap-side style wins */
-            sd.upper_index=BLANK;*style=sd;*middle=uses_middle;chosen=k;
+            sd.upper_index=D64_TEXHASH_BLANK;*style=sd;*middle=uses_middle;chosen=k;
         }
         if(chosen>=0){
             WallRef *r=&AT(ctx->wallrefs,WallRef,chosen);
@@ -865,9 +855,9 @@ static void make_volumes(void) {
             /* Even a blank top is needed as the height reference of wall
                bands, but a blank cap does not need a visible BSP leaf. */
             v->top=surface_floor_sector(v->donor,v->hi,maxheight(room.ceil_h,v->hi),
-                donor.floor_index==NONE?BLANK:donor.floor_index,BLANK);
-            v->bottom=surface_ceiling_sector(v->donor,minheight(room.floor_h,v->lo),v->lo,BLANK,
-                donor.ceiling_index==NONE?BLANK:donor.ceiling_index);
+                donor.floor_index==D64_TEXHASH_MISSING?D64_TEXHASH_BLANK:donor.floor_index,D64_TEXHASH_BLANK);
+            v->bottom=surface_ceiling_sector(v->donor,minheight(room.floor_h,v->lo),v->lo,D64_TEXHASH_BLANK,
+                donor.ceiling_index==D64_TEXHASH_MISSING?D64_TEXHASH_BLANK:donor.ceiling_index);
         }
     }
     for(i=0;i<ctx->oldlines;i++){
@@ -905,7 +895,7 @@ static void make_volumes(void) {
                      * Ordinary physical surfaces must hide off-room portions. */
                     if(v.lo<v.hi){
                         int ceiling=maxheight(other.ceil_h,v.hi);
-                        low=sector(sd.sector,v.lo,ceiling,BLANK,BLANK);
+                        low=sector(sd.sector,v.lo,ceiling,D64_TEXHASH_BLANK,D64_TEXHASH_BLANK);
                         sd.y_offset=(uint16_t)(middle?middle_wall_y(sd.y_offset,v.lo,v.hi,v.hi,ceiling,material):
                                                        donated_wall_y(sd.y_offset,v.hi,v.hi,material));
                         addwall(i,1-flip,low,v.top,sd,1,material);
@@ -917,7 +907,7 @@ static void make_volumes(void) {
                 if(volume_style(i,flip,v,&sd,&material,&middle)){
                     if(v.lo<v.hi){
                         int ceiling=maxheight(room.ceil_h,v.hi);
-                        low=sector(sd.sector,v.lo,ceiling,BLANK,BLANK);
+                        low=sector(sd.sector,v.lo,ceiling,D64_TEXHASH_BLANK,D64_TEXHASH_BLANK);
                         sd.y_offset=(uint16_t)(middle?middle_wall_y(sd.y_offset,v.lo,v.hi,v.hi,ceiling,material):
                                                        donated_wall_y(sd.y_offset,v.hi,v.hi,material));
                         addwall(i,flip,low,v.top,sd,1,material);
@@ -955,7 +945,7 @@ static void make_bands(void) {
                 raw_linedef_t source=ctx->author_lines[r->donor];
                 int si=flip?source.sidedef2:source.sidedef1,lo,hi;
                 raw_sidedef_t style;raw_sector_t range;WallMaterial material;
-                if(si==NIL)continue;
+                if(si==D64_NO_INDEX)continue;
                 if(r->handled&(1u<<flip))continue;
                 if(si>=ctx->origsides)fail("invalid standalone wall donor sidedef");
                 style=ctx->author_sides[si];
@@ -966,21 +956,21 @@ static void make_bands(void) {
                    shared opening. A band can decorate a solid wall, too. */
                 lo=range.floor_h>room.floor_h?range.floor_h:room.floor_h;
                 hi=range.ceil_h<room.ceil_h?range.ceil_h:room.ceil_h;
-                int middle=!visible_texture(style.lower_index);
+                int middle=!D64TextureVisible(style.lower_index);
                 if(middle)style.lower_index=style.mid_index;
                 r->used=1;
                 material=donor_wall_material(source);
                 /* Keep the authored interval even when partly or completely
                  * hidden. A later native action may reveal it. The receiver's
                  * physical geometry, not a compile-time clamp, hides it. */
-                if(middle && visible_texture(style.mid_index)) {
+                if(middle && D64TextureVisible(style.mid_index)) {
                     if(range.floor_h<range.ceil_h) {
                         native_middle_band(i,flip,range.floor_h,range.ceil_h,style,material);
                         native_middle=1;
                     }
                     continue;
                 }
-                if(lo>=hi||style.lower_index==BLANK||style.lower_index==NONE)continue;
+                if(lo>=hi||!D64TextureVisible(style.lower_index))continue;
                 style.y_offset=(uint16_t)(middle?middle_wall_y(style.y_offset,range.floor_h,range.ceil_h,
                                                                hi,room.ceil_h,material):
                                                    donated_wall_y(style.y_offset,range.ceil_h,hi,material));
@@ -1030,18 +1020,18 @@ static void make_donors(void) {
             g->bottomwall=-1;
             for(j=0;j<n;j++){
                 int h=p[j].h;
-                int top=surface_floor_sector(p[j].light,h,maxheight(h,g->maxs),p[j].top,BLANK);
-                int bottom=surface_ceiling_sector(p[j].light,minheight(h,g->mins),h,BLANK,p[j].bottom);
+                int top=surface_floor_sector(p[j].light,h,maxheight(h,g->maxs),p[j].top,D64_TEXHASH_BLANK);
+                int bottom=surface_ceiling_sector(p[j].light,minheight(h,g->mins),h,D64_TEXHASH_BLANK,p[j].bottom);
                 g->order[g->no++]=top;g->order[g->no++]=bottom;
             }
             continue;
         }
-        g->surfaces[0]=shared_surface_sector(p[0].light,p[0].h,g->maxs,p[0].top,BLANK,
+        g->surfaces[0]=shared_surface_sector(p[0].light,p[0].h,g->maxs,p[0].top,D64_TEXHASH_BLANK,
             g->template,&g->extra_ceilings[0]);
         for(j=1;j<n;j++)g->surfaces[j]=shared_surface_sector(p[j].light,p[j].h,p[j-1].h,p[j].top,p[j-1].bottom,
             p[j-1].light,&g->extra_ceilings[j]);
-        g->surfaces[n]=surface_ceiling_sector(p[n-1].light,g->mins,p[n-1].h,BLANK,p[n-1].bottom);
-        for(j=0;j<n-1;j++)g->walls[j]=sector(p[j].light,p[j+1].h,p[j].h,BLANK,BLANK);
+        g->surfaces[n]=surface_ceiling_sector(p[n-1].light,g->mins,p[n-1].h,D64_TEXHASH_BLANK,p[n-1].bottom);
+        for(j=0;j<n-1;j++)g->walls[j]=sector(p[j].light,p[j+1].h,p[j].h,D64_TEXHASH_BLANK,D64_TEXHASH_BLANK);
         /* A single recessed plane could expose blocks of its submerged
            perimeter when the underside donor also owned that wall.
            KEX test 01-BottomWallFirst confirmed the independent blank-flat
@@ -1051,7 +1041,7 @@ static void make_donors(void) {
            perimeter-only variant was also verified in KEX. */
         g->bottomwall=-1;
         if(n==1){
-            g->bottomwall=sector(p[0].light,g->mins,p[0].h,BLANK,BLANK);
+            g->bottomwall=sector(p[0].light,g->mins,p[0].h,D64_TEXHASH_BLANK,D64_TEXHASH_BLANK);
             g->order[g->no++]=g->bottomwall;
         }
         /* KEX-tested order: independent intermediate wall bands, top,
@@ -1088,16 +1078,16 @@ static void make_donors(void) {
                    and the original middle texture, flags and offsets.
                    The physical alias still has a one-sided boundary for
                    sight; neither generated line is in the BLOCKMAP. */
-                if(fs.floor_h>=fs.ceil_h||side.mid_index==BLANK||side.mid_index==NONE)continue;
+                if(fs.floor_h>=fs.ceil_h||!D64TextureVisible(side.mid_index))continue;
                 k=ctx->localowner[f];
                 if(k<0){
-                    k=ctx->localowner[f]=sector(f,fs.floor_h,fs.ceil_h,BLANK,BLANK);
+                    k=ctx->localowner[f]=sector(f,fs.floor_h,fs.ceil_h,D64_TEXHASH_BLANK,D64_TEXHASH_BLANK);
                 }
                 /* Keep the otherwise unused placeholder sector from the
                    tested 06 layout so its known-good baked output stays
                    identical; the visible wall is genuinely one-sided. */
                 if(ctx->solidback[f]<0)
-                    ctx->solidback[f]=sector(f,fs.ceil_h,fs.ceil_h,BLANK,BLANK);
+                    ctx->solidback[f]=sector(f,fs.ceil_h,fs.ceil_h,D64_TEXHASH_BLANK,D64_TEXHASH_BLANK);
                 {
                     raw_linedef_t render=l;
                     raw_sidedef_t rs=AT(ctx->side,raw_sidedef_t,si);
@@ -1105,20 +1095,20 @@ static void make_donors(void) {
                     render.start=s?l.end:l.start;render.end=s?l.start:l.end;
                     render.flags &= ~LINEFLAG_TWO_SIDED;
                     render.textureflags |= LINEFLAG_NO_BLOCKMAP;
-                    if(s)render.renderflags&=~FS_WALL_SCROLL;
+                    if(s)render.renderflags&=~LINEFLAG_SCROLL_MASK;
                     rs.sector=k;render.sidedef1=append(&ctx->side,&rs);
-                    render.sidedef2=NIL;
+                    render.sidedef2=D64_NO_INDEX;
                     w.line=append(&ctx->line,&render);
                     w.owner=k;w.source=i;w.side=s;append(&ctx->walls,&w);
                 }
                 {
                     raw_linedef_t alias=l;
                     raw_sidedef_t blank=clone;
-                    blank.mid_index=BLANK;
+                    blank.mid_index=D64_TEXHASH_BLANK;
                     alias.flags|=LINEFLAG_NO_OCCLUSION;
                     alias.textureflags|=LINEFLAG_NO_BLOCKMAP;
                     k=append(&ctx->side,&blank);
-                    if(s){alias.sidedef2=k;alias.renderflags&=~FS_WALL_SCROLL;}else alias.sidedef1=k;
+                    if(s){alias.sidedef2=k;alias.renderflags&=~LINEFLAG_SCROLL_MASK;}else alias.sidedef1=k;
                     ctx->physical_alias[i]=append(&ctx->line,&alias);
                 }
                 continue;
@@ -1134,16 +1124,16 @@ static void make_donors(void) {
                        sectors, not the false plane(s). Keep an uninterrupted
                        native upper/lower wall, including slots that may open
                        later through native floor/ceiling actions. */
-                    int low=visible_texture(side.lower_index),up=visible_texture(side.upper_index);
+                    int low=D64TextureVisible(side.lower_index),up=D64TextureVisible(side.upper_index);
                     if(!low&&!up)continue;
                     k=ctx->localowner[f];
                     if(k<0)
-                        k=ctx->localowner[f]=sector(f,fs.floor_h,fs.ceil_h,BLANK,BLANK);
-                    if(!low)side.lower_index=BLANK;
-                    if(!up)side.upper_index=BLANK;
+                        k=ctx->localowner[f]=sector(f,fs.floor_h,fs.ceil_h,D64_TEXHASH_BLANK,D64_TEXHASH_BLANK);
+                    if(!low)side.lower_index=D64_TEXHASH_BLANK;
+                    if(!up)side.upper_index=D64_TEXHASH_BLANK;
                     addwall(i,s,k,b,side,1,native_wall_material(i,s));
-                    if(low)clone.lower_index=BLANK;
-                    if(up)clone.upper_index=BLANK;
+                    if(low)clone.lower_index=D64_TEXHASH_BLANK;
+                    if(up)clone.upper_index=D64_TEXHASH_BLANK;
                 } else if(ctx->membership[b]>=0||g->independent||
                     bs.floor_h<g->p[0].h||bs.ceil_h<g->maxs||
                     fs.floor_h!=g->mins||fs.ceil_h!=g->maxs) {
@@ -1151,7 +1141,7 @@ static void make_donors(void) {
                     if(!low&&!up)continue;
                     k=ctx->localowner[f];
                     if(k<0)
-                        k=ctx->localowner[f]=sector(f,fs.floor_h,fs.ceil_h,BLANK,BLANK);
+                        k=ctx->localowner[f]=sector(f,fs.floor_h,fs.ceil_h,D64_TEXHASH_BLANK,D64_TEXHASH_BLANK);
                     {
                         raw_sidedef_t lo=side,hi=side;
                         WallMaterial lo_material=native_wall_material(i,s),hi_material=lo_material;
@@ -1159,36 +1149,36 @@ static void make_donors(void) {
                         if(up)hi=wall_style(i,s,bs.ceil_h,fs.ceil_h,side,&hi_material);
                         if(low&&up&&(lo.x_offset!=hi.x_offset||lo.y_offset!=hi.y_offset||lo_material!=hi_material)){
                             /* Separate upper span with its own independent owner. */
-                            int upperOwner=sector(f,fs.floor_h,fs.ceil_h,BLANK,BLANK);
-                            hi.lower_index=BLANK;
+                            int upperOwner=sector(f,fs.floor_h,fs.ceil_h,D64_TEXHASH_BLANK,D64_TEXHASH_BLANK);
+                            hi.lower_index=D64_TEXHASH_BLANK;
                             addwall(i,s,upperOwner,b,hi,1,hi_material);
                             AT(ctx->walls,Wall,ctx->walls.n-1).standalone=1;
-                            clone.upper_index=BLANK;
+                            clone.upper_index=D64_TEXHASH_BLANK;
                             up=0;
                         }
                         side=low?lo:hi;
                         material=low?lo_material:hi_material;
                         if(up)side.upper_index=hi.upper_index;
                     }
-                    if(!low)side.lower_index=BLANK;
-                    if(!up)side.upper_index=BLANK;
+                    if(!low)side.lower_index=D64_TEXHASH_BLANK;
+                    if(!up)side.upper_index=D64_TEXHASH_BLANK;
                     addwall(i,s,k,b,side,1,material);
-                    if(low)clone.lower_index=BLANK;
-                    if(up)clone.upper_index=BLANK;
+                    if(low)clone.lower_index=D64_TEXHASH_BLANK;
+                    if(up)clone.upper_index=D64_TEXHASH_BLANK;
                 } else {
                     raw_sidedef_t styled;
                     styled=wall_style(i,s,g->p[0].h,bs.floor_h,side,&material);
-                    styled.upper_index=BLANK;
+                    styled.upper_index=D64_TEXHASH_BLANK;
                     addwall(i,s,g->surfaces[0],b,styled,0,material);
                     for(j=0;j<g->np-1;j++){
                         styled=wall_style(i,s,g->p[j+1].h,g->p[j].h,side,&material);
-                        styled.upper_index=BLANK;
+                        styled.upper_index=D64_TEXHASH_BLANK;
                         addwall(i,s,g->walls[j],g->surfaces[j],styled,1,material);
                     }
                     styled=wall_style(i,s,g->mins,g->p[g->np-1].h,side,&material);
-                    styled.upper_index=BLANK;
+                    styled.upper_index=D64_TEXHASH_BLANK;
                     addwall(i,s,g->bottomwall>=0?g->bottomwall:g->surfaces[g->np],g->surfaces[g->np-1],styled,1,material);
-                    clone.lower_index=BLANK;
+                    clone.lower_index=D64_TEXHASH_BLANK;
                 }
             }
             /* A physical sidedef may be shared by unrelated lines. Clone it
@@ -1216,7 +1206,7 @@ static void volume_backing_walls(void) {
 }
 static int cap_rank(int owner) {
     raw_sector_t s=AT(ctx->sec,raw_sector_t,owner);
-    int floor=visible_texture(s.floor_index),ceil=visible_texture(s.ceiling_index);
+    int floor=D64TextureVisible(s.floor_index),ceil=D64TextureVisible(s.ceiling_index);
     if(!floor&&!ceil)return 0;
     if(floor&&ceil)fail("cap sort requires separate face owners");
     return floor?1:2;
@@ -1243,8 +1233,8 @@ static int donor_density(int source,int *requested) {
     int top=clip_top[source],bottom=clip_bottom[source];
     *requested=maxheight(*requested,maxheight(top,bottom));
     if(!s->tag&&!s->special&&!is_receptor(source)) {
-        if(!visible_texture(s->floor_index))top=0;
-        if(!visible_texture(s->ceiling_index))bottom=0;
+        if(!D64TextureVisible(s->floor_index))top=0;
+        if(!D64TextureVisible(s->ceiling_index))bottom=0;
     }
     return maxheight(top,bottom);
 }
@@ -1287,24 +1277,24 @@ static void prepare_backing(void) {
             for(j=0;j<g->no;j++){
                 int owner=g->order[j];
                 raw_sector_t cap=AT(ctx->sec,raw_sector_t,owner);
-                if(visible_texture(cap.floor_index)&&cap.floor_h>=old.floor_h)nearest_floor=0;
-                if(visible_texture(cap.ceiling_index)&&cap.ceil_h<=old.ceil_h)nearest_ceiling=0;
-                if(visible_texture(cap.floor_index)&&cap.floor_h>=g->mins&&cap.floor_h<old.floor_h)
+                if(D64TextureVisible(cap.floor_index)&&cap.floor_h>=old.floor_h)nearest_floor=0;
+                if(D64TextureVisible(cap.ceiling_index)&&cap.ceil_h<=old.ceil_h)nearest_ceiling=0;
+                if(D64TextureVisible(cap.floor_index)&&cap.floor_h>=g->mins&&cap.floor_h<old.floor_h)
                     floor_conflict=1;
-                if(visible_texture(cap.ceiling_index)&&cap.ceil_h<=g->maxs&&cap.ceil_h>old.ceil_h)
+                if(D64TextureVisible(cap.ceiling_index)&&cap.ceil_h<=g->maxs&&cap.ceil_h>old.ceil_h)
                     ceil_conflict=1;
             }
-            if(floor_conflict&&visible_texture(old.floor_index)){
+            if(floor_conflict&&D64TextureVisible(old.floor_index)){
                 if(nearest_floor)physical_floor=1;
-                else ctx->sorted_backing_floor[i]=sector(i,old.floor_h,old.ceil_h,old.floor_index,BLANK);
-                AT(ctx->sec,raw_sector_t,ctx->backing[i]).floor_index=BLANK;
-                AT(ctx->sec,raw_sector_t,ctx->backing[i]).flag &= ~FS_LIQUID;
+                else ctx->sorted_backing_floor[i]=sector(i,old.floor_h,old.ceil_h,old.floor_index,D64_TEXHASH_BLANK);
+                AT(ctx->sec,raw_sector_t,ctx->backing[i]).floor_index=D64_TEXHASH_BLANK;
+                AT(ctx->sec,raw_sector_t,ctx->backing[i]).flag &= ~SECTORFLAG_LIQUID;
                 ctx->sorted_backing_faces++;
             }
-            if(ceil_conflict&&visible_texture(old.ceiling_index)){
+            if(ceil_conflict&&D64TextureVisible(old.ceiling_index)){
                 if(nearest_ceiling)physical_ceiling=1;
-                else ctx->sorted_backing_ceiling[i]=sector(i,old.floor_h,old.ceil_h,BLANK,old.ceiling_index);
-                AT(ctx->sec,raw_sector_t,ctx->backing[i]).ceiling_index=BLANK;
+                else ctx->sorted_backing_ceiling[i]=sector(i,old.floor_h,old.ceil_h,D64_TEXHASH_BLANK,old.ceiling_index);
+                AT(ctx->sec,raw_sector_t,ctx->backing[i]).ceiling_index=D64_TEXHASH_BLANK;
                 ctx->sorted_backing_faces++;
             }
         }
@@ -1312,10 +1302,10 @@ static void prepare_backing(void) {
            inside all render-only caps. Only use an independent sorted cap
            where there is another donated face in front of it. */
         if(!physical_floor){
-            AT(ctx->sec,raw_sector_t,i).floor_index=BLANK;
-            AT(ctx->sec,raw_sector_t,i).flag &= ~FS_LIQUID;
+            AT(ctx->sec,raw_sector_t,i).floor_index=D64_TEXHASH_BLANK;
+            AT(ctx->sec,raw_sector_t,i).flag &= ~SECTORFLAG_LIQUID;
         }
-        if(!physical_ceiling)AT(ctx->sec,raw_sector_t,i).ceiling_index=BLANK;
+        if(!physical_ceiling)AT(ctx->sec,raw_sector_t,i).ceiling_index=D64_TEXHASH_BLANK;
     }
     if(reduced)PrintMsg("ENHANCED: skipped unnecessary blank-face clip grid density on %d receptor sectors\n",reduced);
 }
@@ -1326,7 +1316,7 @@ static int seg(int a,int b,int li,int flip) {
     double dist=hypot(p.x-o.x,p.y-o.y);
     if(dist>65535.)fail("seg offset exceeds format");
     s.start=a;s.end=b;s.linedef=li;s.flip=flip;
-    s.angle=(unsigned short)((int)llround(atan2(q.y-p.y,q.x-p.x)*65536./6.283185307179586));
+    s.angle=(unsigned short)((int)llround(atan2(q.y-p.y,q.x-p.x)*D64_ANGLE_TURN/6.283185307179586));
     s.dist=(unsigned short)llround(dist);return append(&ctx->seg,&s);
 }
 static void word(int n) { uint16_t w=n;append(&ctx->leaf,&w); }
@@ -1360,7 +1350,7 @@ static void splitpoly(const Poly *p,int axis,int cut,Poly *r,Poly *l) {
         if(sa*sb<0){
             double t=sa/(sa-sb);Point q={a.x+t*(b.x-a.x),a.y+t*(b.y-a.y)};
             if(axis)q.y=cut;else q.x=cut;
-            q.x=round(q.x*65536.)/65536.;q.y=round(q.y*65536.)/65536.;
+            q.x=round(q.x*D64_FIXED_SCALE)/D64_FIXED_SCALE;q.y=round(q.y*D64_FIXED_SCALE)/D64_FIXED_SCALE;
             addpoint(r,q);addpoint(l,q);
         }
     }
@@ -1383,7 +1373,7 @@ static int compact_grid_cell(int owner,int donor) {
     src=&ctx->author_secs[owner];
     baked=&AT(ctx->sec,raw_sector_t,owner);
     return !src->tag&&!src->special&&!(src->flag&~0x0200u)&&
-           baked->floor_index==BLANK&&baked->ceiling_index==BLANK;
+           baked->floor_index==D64_TEXHASH_BLANK&&baked->ceiling_index==D64_TEXHASH_BLANK;
 }
 static int emit_leaf(const Poly *p,int owner,int old,int donor,int *edge) {
     raw_subsec_t src=ctx->oldss[old],out;int i,j,first=ctx->seg.n;
@@ -1391,7 +1381,7 @@ static int emit_leaf(const Poly *p,int owner,int old,int donor,int *edge) {
     if(p->n<3||area(p)<=0)fail("degenerate or counter-clockwise leaf");
     word(p->n);
     for(i=0;i<p->n;i++){
-        int a=vertex(p->p[i]),b=vertex(p->p[(i+1)%p->n]),si=NIL;
+        int a=vertex(p->p[i]),b=vertex(p->p[(i+1)%p->n]),si=D64_NO_INDEX;
         if(edge[i]>=0){
             raw_seg_t s=ctx->oldseg[edge[i]];
             if(!donor) {
@@ -1414,7 +1404,7 @@ static int emit_leaf(const Poly *p,int owner,int old,int donor,int *edge) {
     if(first==ctx->seg.n){
         raw_seg_t s=ctx->oldseg[src.first];
         if(donor || ctx->physical_alias[s.linedef]>=0){
-            /* All LEAFS entries in this cell are minisegs (NIL).
+            /* All LEAFS entries in this cell are minisegs (D64_NO_INDEX).
                The off-map, same-sector SEG supplies only ownership.
                Share its singleton SSECTORS range with other cells of
                this owner; never share a drawable or borrowed wall SEG.
@@ -1423,7 +1413,7 @@ static int emit_leaf(const Poly *p,int owner,int old,int donor,int *edge) {
                 ctx->anchor_seg[owner]=seg(ctx->anchor_v1,ctx->anchor_v2,anchor(owner),0)+1;
             else ctx->reused_anchor_segs++;
             out.first=ctx->anchor_seg[owner]-1;out.num=1;
-            return LEAF|append(&ctx->ss,&out);
+            return D64_NODE_SUBSECTOR_FLAG|append(&ctx->ss,&out);
         }
         /* Each interior cell uses the same original SEG as an ownership
            reference, not as a wall LEAFS entry. Reuse only within this
@@ -1435,12 +1425,12 @@ static int emit_leaf(const Poly *p,int owner,int old,int donor,int *edge) {
             if(!*slot)*slot=append(&ctx->seg,&s)+1;
             else ctx->reused_borrowed_grid_segs++;
             out.first=*slot-1;out.num=1;
-            return LEAF|append(&ctx->ss,&out);
+            return D64_NODE_SUBSECTOR_FLAG|append(&ctx->ss,&out);
         }
         append(&ctx->seg,&s);
     }
     out.first=first;out.num=ctx->seg.n-first;
-    return LEAF|append(&ctx->ss,&out);
+    return D64_NODE_SUBSECTOR_FLAG|append(&ctx->ss,&out);
 }
 static int node(int x,int y,int dx,int dy,int r,int l,const Poly *rp,const Poly *lp) {
     raw_node_t n={0};n.x=x;n.y=y;n.dx=dx;n.dy=dy;n.right=r;n.left=l;n.b1=bbox(rp);n.b2=bbox(lp);
@@ -1498,9 +1488,9 @@ static GridPlan make_grid_plan(int o,Group *g) {
     }
     for(i=0;i<vols->n;i++){
         Volume v=vols->v[i];
-        if(visible_texture(AT(ctx->sec,raw_sector_t,v.bottom).ceiling_index))
+        if(D64TextureVisible(AT(ctx->sec,raw_sector_t,v.bottom).ceiling_index))
             plan.caps[plan.n++]=(GridCap){v.bottom,2,0};
-        if(visible_texture(AT(ctx->sec,raw_sector_t,v.top).floor_index))
+        if(D64TextureVisible(AT(ctx->sec,raw_sector_t,v.top).floor_index))
             plan.caps[plan.n++]=(GridCap){v.top,1,0};
     }
     if(ctx->sorted_backing_floor[o]>=0)
@@ -1672,8 +1662,8 @@ static int readword(int pos) {
 }
 static int tree(int idx,int depth) {
     if(depth>128)fail("source tree too deep for experimental pass");
-    if(idx&LEAF){
-        int old=idx&32767,o,i,pos,n;
+    if(idx&D64_NODE_SUBSECTOR_FLAG){
+        int old=idx&D64_NODE_INDEX_MASK,o,i,pos,n;
         raw_subsec_t s,t;Poly p;
         if(old>=ctx->oldsubs)fail("invalid source subsector");
         s=ctx->oldss[old];
@@ -1706,10 +1696,10 @@ static int tree(int idx,int depth) {
             word(n);
             for(i=0;i<n;i++){
                 int vi=readword(pos+4*i),si=readword(pos+4*i+2);word(vi);
-                if(si==NIL)word(NIL);
+                if(si==D64_NO_INDEX)word(D64_NO_INDEX);
                 else {if(si<s.first||si>=s.first+s.num)fail("leaf seg not in source subsector");word(t.first+si-s.first);}
             }
-            return LEAF|append(&ctx->ss,&t);
+            return D64_NODE_SUBSECTOR_FLAG|append(&ctx->ss,&t);
         }
         if(n<3||n>MAX_POLY)fail("invalid target polygon");
         p.n=0;
@@ -1722,7 +1712,7 @@ static int tree(int idx,int depth) {
         raw_node_t n;
         if(idx>=ctx->oldnodes)fail("invalid source node");
         n=ctx->oldnode[idx];
-        if((!(n.right&LEAF)&&n.right>=idx)||(!(n.left&LEAF)&&n.left>=idx))fail("invalid source node order");
+        if((!(n.right&D64_NODE_SUBSECTOR_FLAG)&&n.right>=idx)||(!(n.left&D64_NODE_SUBSECTOR_FLAG)&&n.left>=idx))fail("invalid source node order");
         n.right=tree(n.right,depth+1);n.left=tree(n.left,depth+1);
         return append(&ctx->node,&n);
     }
@@ -1864,7 +1854,7 @@ static glbsp_ret_e normalize_control_outlines(lump_t *meta) {
         meta->length<=0||!meta->data)return GLBSP_E_OK;
     nl=ll->length/sizeof(raw_linedef_t);ns=sl->length/sizeof(raw_sidedef_t);
     nv=vl->length/sizeof(raw_vertex_t);nsec=sc->length/sizeof(raw_sector_t);
-    if(nl>65535||ns>65535||nv>65535||nsec>32767)return GLBSP_E_OK;
+    if(nl>65535||ns>65535||nv>65535||nsec>D64_SIGNED_RECORD_LIMIT)return GLBSP_E_OK;
     lines=(raw_linedef_t*)ll->data;sides=(const raw_sidedef_t*)sl->data;verts=(const raw_vertex_t*)vl->data;
     mark=calloc(nsec+1,sizeof(int));head=calloc(nsec+1,sizeof(int));
     count=calloc(nsec+1,sizeof(int));degree=calloc(nv+1,sizeof(int));
@@ -1947,7 +1937,7 @@ static glbsp_ret_e normalize_control_outlines(lump_t *meta) {
                 uint16_t swap=l->start;l->start=l->end;l->end=swap;
                 l->sidedef1=l->sidedef2;
             }
-            l->sidedef2=NIL;
+            l->sidedef2=D64_NO_INDEX;
             l->flags=(l->flags&~LINEFLAG_TWO_SIDED)|LINEFLAG_IMPASSABLE;
             prev=k;v=nextv;
         }
@@ -1977,7 +1967,7 @@ static glbsp_ret_e read_metadata_options(lump_t *meta) {
        sl->length%sizeof(raw_sector_t)||ll->length%sizeof(raw_linedef_t)||
        meta->length<=0||!meta->data)return rec_error(error);
     ns=sl->length/sizeof(raw_sector_t);nl=ll->length/sizeof(raw_linedef_t);
-    if(ns>32767||nl>65534)return rec_error("source geometry exceeds index limits");
+    if(ns>D64_SIGNED_RECORD_LIMIT||nl>D64_UNSIGNED_RECORD_LIMIT)return rec_error("source geometry exceeds index limits");
     for(i=0;i<meta->length;i++)if(!((const unsigned char *)meta->data)[i]||((const unsigned char *)meta->data)[i]>=128)
         return rec_error("metadata must be ASCII");
     clip_top=malloc(ns?ns:1);clip_bottom=malloc(ns?ns:1);blind_sector=calloc(ns?ns:1,1);noflats_sector=calloc(ns?ns:1,1);line_options=calloc(nl?nl:1,1);
@@ -2042,7 +2032,7 @@ static glbsp_ret_e restore_recovery(lump_t *meta) {
     total=meta->length;
     if(rec_read(p+8)!=rec_crc(p+12,total-12))return rec_error("recovery checksum mismatch");
     body=p+12;author_len=rec_read(body);anchors=rec_read(body+4);
-    if(!author_len||anchors>32768)return rec_error("invalid recovery counts");
+    if(!author_len||anchors>D64_SIGNED_INDEX_CAPACITY)return rec_error("invalid recovery counts");
     for(i=0;i<4;i++)counts[i]=rec_read(body+8+4*i);
     pos=36;
     for(i=0;i<CHECK_COUNT;i++,pos+=8){
@@ -2250,7 +2240,7 @@ static void compact_cap_anchors(int *linemap,int *segmap,int *lineidx,int *segid
         if(count>(ctx->leaf.n-pos)/2)fail("invalid cap LEAFS polygon");
         for(j=0;j<count;j++){
             uint16_t *si=&AT(ctx->leaf,uint16_t,pos+2*j+1);
-            if(*si!=NIL){
+            if(*si!=D64_NO_INDEX){
                 if(*si>=oldsegs||segmap[*si]!=*si)
                     fail("drawable LEAFS entry would reference a removed cap anchor");
                 *si=segidx[*si];
@@ -2280,7 +2270,7 @@ static void compact_helper_sectors(void) {
     int *map,*role,*deny,*blocked,*newidx,*parent,*gameplay,*sidemap;
     int *linemap,*segmap,*lineidx,*segidx;
     CompactSector *keys;
-    size_t before_reject=((size_t)n*n+7)/8;
+    size_t before_reject=D64RejectBytes(n);
     int oldside=ctx->side.n,sideout,oldline=ctx->line.n,oldseg=ctx->seg.n;
     if(n<=ctx->oldsecs)return;
     /* All arrays have the same lifetime; one allocation also makes
@@ -2338,7 +2328,7 @@ static void compact_helper_sectors(void) {
     for(i=ctx->oldsecs;i<n;i++){
         raw_sector_t s=AT(ctx->sec,raw_sector_t,i);
         int source=ctx->sector_source[i];
-        int visible=visible_texture(s.floor_index)||visible_texture(s.ceiling_index);
+        int visible=D64TextureVisible(s.floor_index)||D64TextureVisible(s.ceiling_index);
         /* Exact native records and source identity are still required.
            Protect all dynamic properties and every gameplay component.
            Do not merge unused visible records (e.g. sky initialization).
@@ -2362,8 +2352,8 @@ static void compact_helper_sectors(void) {
         for(j=i+1;j<nkeys&&same_compact_sector(&keys[i],&keys[j]);j++);
         /* Preserve the last copy of a visible record, as loaders may
            select global sky settings in sector iteration order. */
-        rep=(visible_texture(keys[i].sector.floor_index)||
-             visible_texture(keys[i].sector.ceiling_index))?keys[j-1].index:keys[i].index;
+        rep=(D64TextureVisible(keys[i].sector.floor_index)||
+             D64TextureVisible(keys[i].sector.ceiling_index))?keys[j-1].index:keys[i].index;
         for(k=i;k<j;k++)map[keys[k].index]=rep;
     }
     /* A newly self-referencing line can behave differently on engines
@@ -2383,7 +2373,7 @@ static void compact_helper_sectors(void) {
         raw_sector_t s=AT(ctx->sec,raw_sector_t,i);
         int rep=map[i];
         merged++;
-        if(visible_texture(s.floor_index)||visible_texture(s.ceiling_index))visible_merged++;
+        if(D64TextureVisible(s.floor_index)||D64TextureVisible(s.ceiling_index))visible_merged++;
         if(ctx->anchor[i]>=0){
             int a=ctx->anchor[i],b=ctx->anchor[rep];
             int sa=ctx->anchor_seg[i]-1,sb=ctx->anchor_seg[rep]-1;
@@ -2442,8 +2432,8 @@ static void compact_helper_sectors(void) {
     }
     for(i=0;i<ctx->line.n;i++){
         raw_linedef_t *l=&AT(ctx->line,raw_linedef_t,i);
-        if(l->sidedef1!=NIL)l->sidedef1=sidemap[l->sidedef1];
-        if(l->sidedef2!=NIL)l->sidedef2=sidemap[l->sidedef2];
+        if(l->sidedef1!=D64_NO_INDEX)l->sidedef1=sidemap[l->sidedef1];
+        if(l->sidedef2!=D64_NO_INDEX)l->sidedef2=sidemap[l->sidedef2];
     }
     ctx->side.n=sideout;
     ctx->reused_helper_sides+=oldside-sideout;
@@ -2452,41 +2442,41 @@ static void compact_helper_sectors(void) {
     PrintMsg("ENHANCED: consolidated %d identical static helper sectors, removed %d unused "
              "(%d SECTORS bytes, %d REJECT bytes saved)\n",merged,unused,
              (n-out)*(int)sizeof(raw_sector_t),
-             (int)(before_reject-((size_t)out*out+7)/8));
+             (int)(before_reject-D64RejectBytes(out)));
     free(ctx->compact_work);ctx->compact_work=NULL;
 }
 static void compile(lump_t *meta) {
     int i,pos=0,minx=32767,maxx=-32768,miny=32767,maxy=-32768,oldreject,root;
     const unsigned char *reject;
     uint32_t counts[4];
-    load(&ctx->vert,"VERTEXES",sizeof(raw_vertex_t),32768);
-    load(&ctx->line,"LINEDEFS",sizeof(raw_linedef_t),MAX_RECORDS);
-    load(&ctx->side,"SIDEDEFS",sizeof(raw_sidedef_t),MAX_RECORDS);
-    load(&ctx->sec,"SECTORS",sizeof(raw_sector_t),32767);
+    load(&ctx->vert,"VERTEXES",sizeof(raw_vertex_t),D64_SIGNED_INDEX_CAPACITY);
+    load(&ctx->line,"LINEDEFS",sizeof(raw_linedef_t),D64_UNSIGNED_RECORD_LIMIT);
+    load(&ctx->side,"SIDEDEFS",sizeof(raw_sidedef_t),D64_UNSIGNED_RECORD_LIMIT);
+    load(&ctx->sec,"SECTORS",sizeof(raw_sector_t),D64_SIGNED_RECORD_LIMIT);
     counts[0]=ctx->vert.n;counts[1]=ctx->line.n;counts[2]=ctx->side.n;counts[3]=ctx->sec.n;
     ctx->oldsecs=ctx->sec.n;ctx->oldlines=ctx->line.n;ctx->oldverts=ctx->vert.n;
     ctx->oldseg=input("SEGS",sizeof(raw_seg_t),&ctx->oldsegs);
     ctx->oldss=input("SSECTORS",sizeof(raw_subsec_t),&ctx->oldsubs);
     ctx->oldnode=input("NODES",sizeof(raw_node_t),&ctx->oldnodes);
     ctx->oldleaf=input("LEAFS",1,&ctx->oldleafbytes);
-    init(&ctx->seg,sizeof(raw_seg_t),MAX_RECORDS);init(&ctx->ss,sizeof(raw_subsec_t),32767);
-    init(&ctx->node,sizeof(raw_node_t),32767);init(&ctx->leaf,2,INT_MAX/4);init(&ctx->walls,sizeof(Wall),MAX_RECORDS);
+    init(&ctx->seg,sizeof(raw_seg_t),D64_UNSIGNED_RECORD_LIMIT);init(&ctx->ss,sizeof(raw_subsec_t),D64_SIGNED_RECORD_LIMIT);
+    init(&ctx->node,sizeof(raw_node_t),D64_SIGNED_RECORD_LIMIT);init(&ctx->leaf,2,INT_MAX/4);init(&ctx->walls,sizeof(Wall),D64_UNSIGNED_RECORD_LIMIT);
     ctx->membership=checked(ctx->oldsecs*sizeof(int));
-    ctx->visited=checked(ctx->oldsecs);ctx->vertexhash=checked(65536*sizeof(int));
+    ctx->visited=checked(ctx->oldsecs);ctx->vertexhash=checked(VERTEX_HASH_CAPACITY*sizeof(int));
     ctx->localowner=checked(ctx->oldsecs*sizeof(int));ctx->solidback=checked(ctx->oldsecs*sizeof(int));
-    ctx->anchor=checked(32768*sizeof(int));
-    ctx->anchor_seg=checked(32768*sizeof(int));
+    ctx->anchor=checked(D64_SIGNED_INDEX_CAPACITY*sizeof(int));
+    ctx->anchor_seg=checked(D64_SIGNED_INDEX_CAPACITY*sizeof(int));
     ctx->borrowed_grid_seg=checked((size_t)ctx->oldsegs*sizeof(int));
-    ctx->paired_cap_owner=checked(32768*sizeof(int));
-    ctx->paired_cap_sector=checked(32768);
-    ctx->blank_helper_side=checked(32768*sizeof(int));
-    ctx->sector_source=checked(32768*sizeof(int));
-    for(i=0;i<32768;i++)ctx->sector_source[i]=-1;
+    ctx->paired_cap_owner=checked(D64_SIGNED_INDEX_CAPACITY*sizeof(int));
+    ctx->paired_cap_sector=checked(D64_SIGNED_INDEX_CAPACITY);
+    ctx->blank_helper_side=checked(D64_SIGNED_INDEX_CAPACITY*sizeof(int));
+    ctx->sector_source=checked(D64_SIGNED_INDEX_CAPACITY*sizeof(int));
+    for(i=0;i<D64_SIGNED_INDEX_CAPACITY;i++)ctx->sector_source[i]=-1;
     for(i=0;i<ctx->oldsecs;i++)ctx->sector_source[i]=i;
     ctx->physical_alias=checked(ctx->oldlines*sizeof(int));
     for(i=0;i<ctx->oldlines;i++)ctx->physical_alias[i]=-1;
     for(i=0;i<ctx->oldsecs;i++)ctx->membership[i]=ctx->localowner[i]=ctx->solidback[i]=-1;
-    for(i=0;i<32768;i++)ctx->anchor[i]=-1;
+    for(i=0;i<D64_SIGNED_INDEX_CAPACITY;i++)ctx->anchor[i]=-1;
     parse_fs2(meta);
     if(!ctx->ng&&!ctx->wallrefs.n&&!ctx->nvolumes){
         suppress_flats();
@@ -2527,7 +2517,7 @@ static void compile(lump_t *meta) {
         pos+=2+4*n;
     }
     if(pos!=ctx->oldleafbytes||!ctx->oldsubs)fail("LEAFS count mismatch");
-    root=tree(ctx->oldnodes?ctx->oldnodes-1:LEAF,0);
+    root=tree(ctx->oldnodes?ctx->oldnodes-1:D64_NODE_SUBSECTOR_FLAG,0);
     if(root!=ctx->node.n-1||ctx->node.n+1!=ctx->ss.n)fail("bad baked tree root");
     preserve_slide_angles();
     for(i=0;i<ctx->walls.n;i++){
@@ -2545,8 +2535,8 @@ static void compile(lump_t *meta) {
         fail("marked sector has no source BSP leaf");
     compact_helper_sectors();
     reject=input("REJECT",1,&oldreject);
-    {size_t bits=(size_t)ctx->sec.n*ctx->sec.n;int a,b;
-     ctx->reject=checked((bits+7)/8);
+    {size_t reject_bytes=D64RejectBytes(ctx->sec.n);int a,b;
+     ctx->reject=checked(reject_bytes);
      for(a=0;a<ctx->oldsecs;a++)for(b=0;b<ctx->oldsecs;b++){
          size_t old=(size_t)a*ctx->oldsecs+b,now=(size_t)a*ctx->sec.n+b;
          if(old/8<(size_t)oldreject&&(reject[old/8]&(1<<(old%8))))ctx->reject[now/8]|=1<<(now%8);
@@ -2558,7 +2548,7 @@ static void compile(lump_t *meta) {
              size_t x=(size_t)a*ctx->sec.n+b,y=(size_t)b*ctx->sec.n+a;
              ctx->reject[x/8]|=1<<(x%8);ctx->reject[y/8]|=1<<(y%8);
          }
-     AppendLevelLump(CreateLevelLump("REJECT"),ctx->reject,(bits+7)/8);}
+     AppendLevelLump(CreateLevelLump("REJECT"),ctx->reject,reject_bytes);}
     put("VERTEXES",&ctx->vert);put("LINEDEFS",&ctx->line);put("SIDEDEFS",&ctx->side);put("SECTORS",&ctx->sec);
     put("SEGS",&ctx->seg);put("SSECTORS",&ctx->ss);put("LEAFS",&ctx->leaf);put("NODES",&ctx->node);
     suppress_flats();

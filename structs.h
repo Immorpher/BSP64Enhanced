@@ -22,6 +22,58 @@
 #define __GLBSP_STRUCTS_H__
 
 #include "system.h"
+#include <stddef.h>
+
+/* ----- Native Doom 64 format constants ------------------- */
+
+// The two non-drawn texture hashes used by the compiler.
+#define D64_TEXHASH_MISSING  111    // "?"
+#define D64_TEXHASH_BLANK    58801  // "BLANK"
+
+static inline int D64TextureVisible(int texture)
+{
+  return texture != D64_TEXHASH_BLANK && texture != D64_TEXHASH_MISSING;
+}
+
+// Vertex coordinates are signed 16.16 fixed point. SEG angles have a
+// separate 16-bit circular representation: 65536 units per full turn.
+#define D64_FIXED_SCALE  65536.0
+#define D64_ANGLE_TURN   65536
+#define D64_ANGLE_MASK   (D64_ANGLE_TURN - 1)
+
+// Full index ranges, and the builder's existing conservative record
+// count limits. Vertices may use the full index range; the other
+// record checks retain their existing signed/unsigned thresholds.
+#define D64_SIGNED_INDEX_CAPACITY    32768
+#define D64_UNSIGNED_INDEX_CAPACITY  65536
+#define D64_SIGNED_RECORD_LIMIT     (D64_SIGNED_INDEX_CAPACITY - 1)
+#define D64_UNSIGNED_RECORD_LIMIT   (D64_UNSIGNED_INDEX_CAPACITY - 2)
+
+// No sidedef/sector reference, or a LEAFS entry without a real SEG.
+#define D64_NO_INDEX  0xFFFF
+
+// The NODES child field reserves its high bit to identify a subsector.
+#define D64_NODE_SUBSECTOR_FLAG  0x8000
+#define D64_NODE_INDEX_MASK      (D64_NODE_SUBSECTOR_FLAG - 1)
+
+// Native BLOCKMAP cells and the terminating word of each linedef list.
+#define D64_BLOCK_SIZE     128
+#define D64_BLOCKMAP_END   0xFFFF
+
+// One bit per ordered sector pair, rounded up to whole bytes.
+static inline size_t D64RejectBytes(size_t sectors)
+{
+  return (sectors * sectors + 7) / 8;
+}
+
+/* ------ Sector flags and legacy builder specials -------- */
+
+#define SECTORFLAG_LIQUID       0x0004u
+#define SECTORSPECIAL_BLIND     999  // legacy BSP64 Enhanced compatibility
+
+/* ------ Linedef activation flags ------------------------ */
+
+#define LINEUSE_MACRO  0x01
 
 /* ------ Linedef Flags ------------------------------------ */
 // First 16 bit flags in normal flags spot
@@ -47,6 +99,8 @@
 #define LINEFLAG_SCROLL_RIGHT	0x4
 #define LINEFLAG_SCROLL_UP		0x8
 #define LINEFLAG_SCROLL_DOWN	0x10
+#define LINEFLAG_SCROLL_MASK (LINEFLAG_SCROLL_LEFT | LINEFLAG_SCROLL_RIGHT | \
+                              LINEFLAG_SCROLL_UP | LINEFLAG_SCROLL_DOWN)
 #define LINEFLAG_PEG_UP_COLOR	0x20
 #define LINEFLAG_PEG_LOW_COLOR	0x40
 #define LINEFLAG_COLOR_BLENDING	0x80

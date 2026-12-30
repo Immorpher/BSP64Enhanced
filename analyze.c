@@ -97,19 +97,11 @@ static int SidedefSectorCompare(const sidedef_t *A, const sidedef_t *B)
 // Doom 64 does not draw BLANK, and "?" is a missing texture placeholder.
 // Their offsets cannot be seen when all three texture slots are blank.
 // Protected sidedefs (e.g. scrollers and switches) never use this rule.
-#define TEXHASH_MISSING  111    // "?"
-#define TEXHASH_BLANK    58801  // "BLANK"
-
-static int TextureOffsetUnseen(int texture)
-{
-  return texture == TEXHASH_BLANK || texture == TEXHASH_MISSING;
-}
-
 static int SidedefOffsetsUnseen(const sidedef_t *S)
 {
-  return TextureOffsetUnseen(S->upper_index) &&
-         TextureOffsetUnseen(S->lower_index) &&
-         TextureOffsetUnseen(S->mid_index);
+  return !D64TextureVisible(S->upper_index) &&
+         !D64TextureVisible(S->lower_index) &&
+         !D64TextureVisible(S->mid_index);
 }
 
 // Explicit merge groups ignore textures and offsets, but retain sector
@@ -250,13 +242,13 @@ void MergeLegacyFlaggedLineSidedefs(void)
     // Most maps have no legacy merge flags; avoid allocating the tag table
     // unless this compatibility pass actually needs it.
     if (!first)
-      first = UtilCalloc(65536 * sizeof(linedef_t *));
+      first = UtilCalloc(D64_UNSIGNED_INDEX_CAPACITY * sizeof(linedef_t *));
 
-    F = first[L->tag & 0xFFFF];
+    F = first[L->tag & (D64_UNSIGNED_INDEX_CAPACITY - 1)];
 
     if (F == NULL)
     {
-      first[L->tag & 0xFFFF] = L;
+      first[L->tag & (D64_UNSIGNED_INDEX_CAPACITY - 1)] = L;
       continue;
     }
 

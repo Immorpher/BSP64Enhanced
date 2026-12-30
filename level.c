@@ -221,8 +221,8 @@ static void GetVertices(void)
   {
     vertex_t *vert = NewVertex();
 
-    vert->x = (float_g) SINT32(raw->x) / 65536.0;
-    vert->y = (float_g) SINT32(raw->y) / 65536.0;
+    vert->x = (float_g) SINT32(raw->x) / D64_FIXED_SCALE;
+    vert->y = (float_g) SINT32(raw->y) / D64_FIXED_SCALE;
 
     vert->index = i;
   }
@@ -346,7 +346,7 @@ static void GetSidedefs(void)
   {
     sidedef_t *side = NewSidedef();
 
-    side->sector = (SINT16(raw->sector) == -1) ? NULL :
+    side->sector = (UINT16(raw->sector) == D64_NO_INDEX) ? NULL :
         LookupSector(UINT16(raw->sector));
 
     if (side->sector)
@@ -369,13 +369,11 @@ static void GetSidedefs(void)
 // change a sidedef's texture at runtime.
 static int LineProtectsSidedef(const linedef_t *line)
 {
-  int changes_texture = (line->action_type != 0 || (line->use_type & 0x01)) &&
+  int changes_texture = (line->action_type != 0 || (line->use_type & LINEUSE_MACRO)) &&
       (line->flags & (LINEFLAG_DECAL_UPPER | LINEFLAG_DECAL_LOWER));
 
   return changes_texture || line->tag != 0 ||
-      (line->render_flags & (LINEFLAG_SCROLL_LEFT | LINEFLAG_SCROLL_RIGHT |
-                             LINEFLAG_SCROLL_UP | LINEFLAG_SCROLL_DOWN |
-                             LINEFLAG_DISPLAY_LOWER)) ||
+      (line->render_flags & (LINEFLAG_SCROLL_MASK | LINEFLAG_DISPLAY_LOWER)) ||
       (line->flags & LINEFLAG_DISPLAY_UPPER);
 }
 
@@ -402,7 +400,7 @@ static sidedef_t *ReadLineSidedef(uint16_g num, const linedef_t *line)
 {
   sidedef_t *side;
 
-  if (num == 0xFFFF)
+  if (num == D64_NO_INDEX)
     return NULL;
 
   if ((int)num >= num_sidedefs && (sint16_g)(num) < 0)
@@ -496,12 +494,12 @@ static INLINE_G int TransformAngle(angle_g angle)
 {
   int result;
   
-  result = (int)(angle * 65536.0 / 360.0);
+  result = (int)(angle * D64_ANGLE_TURN / 360.0);
   
   if (result < 0)
-    result += 65536;
+    result += D64_ANGLE_TURN;
 
-  return (result & 0xFFFF);
+  return (result & D64_ANGLE_MASK);
 }
 
 static int SegCompare(const void *p1, const void *p2)
@@ -530,15 +528,15 @@ static int real_vert_num = 0;
 // partition a point is on.
 static INLINE_G int VertexFixed(double v)
 {
-  return (int) floor(v * 65536.0 + 0.5);
+  return (int) floor(v * D64_FIXED_SCALE + 0.5);
 }
 
 // number of vertices that the Doom 64 engine can index
 #ifndef VERTEX_SOFT_LIMIT
-#define VERTEX_SOFT_LIMIT  32768   // signed 16-bit index (original engine)
+#define VERTEX_SOFT_LIMIT  D64_SIGNED_INDEX_CAPACITY   // signed 16-bit index (original engine)
 #endif
 #ifndef VERTEX_HARD_LIMIT
-#define VERTEX_HARD_LIMIT  65536   // unsigned 16-bit index (file format)
+#define VERTEX_HARD_LIMIT  D64_UNSIGNED_INDEX_CAPACITY   // unsigned 16-bit index (file format)
 #endif
 
 //
@@ -563,12 +561,7 @@ static float_g SnapNearWhole(float_g value)
 static unsigned VertexOutputSlot(lump_t *lump, const raw_vertex_t *raw,
     const int *table, unsigned mask)
 {
-  unsigned h = (uint32_t)raw->x * 2654435761u ^
-               (uint32_t)raw->y * 2246822519u;
-  h ^= h >> 16;
-  h *= 0x7feb352du;
-  h ^= h >> 15;
-  h &= mask;
+  unsigned h = UtilVertexHash(raw->x, raw->y) & mask;
 
   while (table[h])
   {
@@ -692,7 +685,7 @@ static void PutLeafs(void)
 		for(j = 0; j < sub->seg_count; j++)
 		{
 			vertex_t *vert;
-			static const int miniseg = -1;
+			static const uint16_g miniseg = D64_NO_INDEX;
 			int v;
 
 			vert = seg->start;
@@ -745,9 +738,9 @@ static void PutSectors(void)
     AppendLevelLump(lump, &raw, sizeof(raw));
   }
 
-  if (num_sectors > 65534)
+  if (num_sectors > D64_UNSIGNED_RECORD_LIMIT)
     MarkHardFailure(LIMIT_SECTORS);
-  else if (num_sectors > 32767)
+  else if (num_sectors > D64_SIGNED_RECORD_LIMIT)
     MarkSoftFailure(LIMIT_SECTORS);
 }
 
@@ -763,7 +756,7 @@ static void PutSidedefs(void)
     raw_sidedef_t raw;
     sidedef_t *side = lev_sidedefs[i];
 
-    raw.sector = (side->sector == NULL) ? SINT16(-1) :
+    raw.sector = (side->sector == NULL) ? UINT16(D64_NO_INDEX) :
         UINT16(side->sector->index);
 
     raw.x_offset = SINT16(side->x_offset);
@@ -776,9 +769,9 @@ static void PutSidedefs(void)
     AppendLevelLump(lump, &raw, sizeof(raw));
   }
 
-  if (num_sidedefs > 65534)
+  if (num_sidedefs > D64_UNSIGNED_RECORD_LIMIT)
     MarkHardFailure(LIMIT_SIDEDEFS);
-  else if (num_sidedefs > 32767)
+  else if (num_sidedefs > D64_SIGNED_RECORD_LIMIT)
     MarkSoftFailure(LIMIT_SIDEDEFS);
 }
 
@@ -806,15 +799,15 @@ static void PutLinedefs(void)
 
     raw.tag   = UINT16(line->tag);
 
-    raw.sidedef1 = line->right ? UINT16(line->right->index) : 0xFFFF;
-    raw.sidedef2 = line->left  ? UINT16(line->left->index)  : 0xFFFF;
+    raw.sidedef1 = line->right ? UINT16(line->right->index) : D64_NO_INDEX;
+    raw.sidedef2 = line->left  ? UINT16(line->left->index)  : D64_NO_INDEX;
 
     AppendLevelLump(lump, &raw, sizeof(raw));
   }
 
-  if (num_linedefs > 65534)
+  if (num_linedefs > D64_UNSIGNED_RECORD_LIMIT)
     MarkHardFailure(LIMIT_LINEDEFS);
-  else if (num_linedefs > 32767)
+  else if (num_linedefs > D64_SIGNED_RECORD_LIMIT)
     MarkSoftFailure(LIMIT_LINEDEFS);
 }
 
@@ -879,7 +872,7 @@ static void PutSegs(void)
     if (!EnhancedNoBsp(line->source_index) || line->zero_len ||
         (!line->right && !line->left))
       continue;
-    if (count >= 65534) { MarkHardFailure(LIMIT_SEGS); break; }
+    if (count >= D64_UNSIGNED_RECORD_LIMIT) { MarkHardFailure(LIMIT_SEGS); break; }
     if (!line->right) { a = line->end; b = line->start; }
     raw.start = UINT16(VertexIndex16Bit(a));
     raw.end = UINT16(VertexIndex16Bit(b));
@@ -891,9 +884,9 @@ static void PutSegs(void)
     count++;
   }
 
-  if (count > 65534)
+  if (count > D64_UNSIGNED_RECORD_LIMIT)
     MarkHardFailure(LIMIT_SEGS);
-  else if (count > 32767)
+  else if (count > D64_SIGNED_RECORD_LIMIT)
     MarkSoftFailure(LIMIT_SEGS);
 }
 
@@ -922,7 +915,7 @@ static void PutSubsecs(void)
 #   endif
   }
 
-  if (num_subsecs > 32767)
+  if (num_subsecs > D64_SIGNED_RECORD_LIMIT)
     MarkHardFailure(LIMIT_SSECTORS);
 }
 
@@ -958,14 +951,14 @@ static void PutOneNode(node_t *node, lump_t *lump)
   if (node->r.node)
     raw.right = UINT16(node->r.node->index);
   else if (node->r.subsec)
-    raw.right = UINT16(node->r.subsec->index | 0x8000);
+    raw.right = UINT16(node->r.subsec->index | D64_NODE_SUBSECTOR_FLAG);
   else
     InternalError("Bad right child in node %d", node->index);
 
   if (node->l.node)
     raw.left = UINT16(node->l.node->index);
   else if (node->l.subsec)
-    raw.left = UINT16(node->l.subsec->index | 0x8000);
+    raw.left = UINT16(node->l.subsec->index | D64_NODE_SUBSECTOR_FLAG);
   else
     InternalError("Bad left child in node %d", node->index);
 
@@ -998,7 +991,7 @@ static void PutNodes(char *name, node_t *root)
     InternalError("PutNodes miscounted (%d != %d)",
       node_cur_index, num_nodes);
 
-  if (node_cur_index > 32767)
+  if (node_cur_index > D64_SIGNED_RECORD_LIMIT)
     MarkHardFailure(LIMIT_NODES);
 }
 
