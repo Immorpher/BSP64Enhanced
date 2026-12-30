@@ -416,7 +416,6 @@ static int append_grid_bands(FS *ctx,const Poly *p,int old,int *edge,int root) {
 static int grid(FS *ctx,const Poly *p,int old,int o,Group *g,const GridPlan *plan,int density) {
     raw_bbox_t b=bbox(ctx,p);int axis,k,edge[MAX_POLY],root;
     int spacing=density?(256>>density):0;
-    if(cur_comms->cancelled)FSFail(ctx,"build cancelled");
     if(spacing&&!g&&!ctx->volumes[o].n){
         raw_subsec_t src=ctx->oldss[old];int i,j,visible=0;
         for(i=0;i<p->n&&!visible;i++)for(j=src.first;j<src.first+src.num;j++){

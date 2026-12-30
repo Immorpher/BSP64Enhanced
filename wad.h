@@ -18,8 +18,8 @@
 //
 //------------------------------------------------------------------------
 
-#ifndef __GLBSP_WAD_H__
-#define __GLBSP_WAD_H__
+#ifndef BSP64_WAD_H
+#define BSP64_WAD_H
 
 #include "structs.h"
 #include "system.h"
@@ -59,9 +59,6 @@ wad_t;
 
 typedef struct level_s
 {
-  // various flags
-  int flags;
-
   // the child lump list
   struct lump_s *children;
 
@@ -119,14 +116,8 @@ lump_t;
 /* this lump should be copied from the input wad */
 #define LUMP_COPY_ME       0x0004
 
-/* this lump shouldn't be written to the output wad */
-#define LUMP_IGNORE_ME     0x0008
-
 /* this lump needs to be loaded */
 #define LUMP_READ_ME       0x0100
-
-/* this lump is new (didn't exist in the original) */
-#define LUMP_NEW           0x0200
 
 
 /* ----- function prototypes --------------------- */
@@ -135,21 +126,21 @@ lump_t;
 // 'load_all' is false, lumps other than level info will be marked as
 // copyable instead of loaded.
 //
-// Returns GLBSP_E_OK if all went well, otherwise an error code (in
-// which case cur_comms->message has been set and all files/memory
+// Returns BUILD_OK if all went well, otherwise an error code (in
+// which case cur_state->message has been set and all files/memory
 // have been freed).
 //
-glbsp_ret_e ReadWadFile(const char *filename);
+build_result_t ReadWadFile(const char *filename);
 
 // open the output wad file and write the contents.  Any lumps marked
 // as copyable will be copied from the input file instead of from
 // memory.  Lumps marked as ignorable will be skipped.
 //
-// Returns GLBSP_E_OK if all went well, otherwise an error code (in
-// which case cur_comms->message has been set -- but no files/memory
+// Returns BUILD_OK if all went well, otherwise an error code (in
+// which case cur_state->message has been set -- but no files/memory
 // are freed).
 //
-glbsp_ret_e WriteWadFile(const char *filename);
+build_result_t WriteWadFile(const char *filename);
 
 // close all wad files and free any memory.
 void CloseWads(void);
@@ -187,14 +178,6 @@ lump_t *CreateLevelLump(const char *name);
 //
 void AppendLevelLump(lump_t *lump, const void *data, int length);
 
-// for the current GL lump, add a keyword/value pair into the
-// level marker lump.
-
-// Zlib compression support
-//void ZLibBeginLump(lump_t *lump);
-//void ZLibAppendLump(const void *data, int length);
-//void ZLibFinishLump(void);
-
 // mark the fact that this level failed to build.
 void MarkSoftFailure(int soft);
 void MarkHardFailure(int hard);
@@ -216,4 +199,4 @@ void ReportFailedLevels(void);
 #define SINT32(x)  ((sint32_g) Endian_U32((uint32_g) (x)))
 
 
-#endif /* __GLBSP_WAD_H__ */
+#endif /* BSP64_WAD_H */

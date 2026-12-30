@@ -1,8 +1,8 @@
 #ifndef BSP64_FALSE_SURFACE_H
 #define BSP64_FALSE_SURFACE_H
-#include "glbsp.h"
-glbsp_ret_e FalseSurfaceCheck(void);
-glbsp_ret_e FalseSurfaceBuild(void);
+#include "builder.h"
+build_result_t FalseSurfaceCheck(void);
+build_result_t FalseSurfaceBuild(void);
 void FalseSurfaceClearRecovery(void);
 int EnhancedBlind(int sector);
 int EnhancedDonorOnly(int sector);

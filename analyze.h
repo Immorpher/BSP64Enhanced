@@ -18,8 +18,8 @@
 //
 //------------------------------------------------------------------------
 
-#ifndef __GLBSP_ANALYZE_H__
-#define __GLBSP_ANALYZE_H__
+#ifndef BSP64_ANALYZE_H
+#define BSP64_ANALYZE_H
 
 #include "structs.h"
 #include "level.h"
@@ -55,4 +55,4 @@ vertex_t *NewVertexFromSplitSeg(seg_t *seg, float_g x, float_g y);
 //
 sector_t * VertexCheckOpen(vertex_t *vert, float_g dx, float_g dy);
 
-#endif /* __GLBSP_ANALYZE_H__ */
+#endif /* BSP64_ANALYZE_H */

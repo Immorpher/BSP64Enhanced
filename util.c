@@ -31,12 +31,6 @@
 
 #include "util.h"
 
-#ifdef WIN32
-#include <windows.h>
-#else
-#include <time.h>
-#endif
-
 
 //
 // UtilCalloc
@@ -124,38 +118,6 @@ char *UtilStrNDup(const char *str, int size)
   return result;
 }
 
-char *UtilFormat(const char *str, ...)
-{
-  /* Algorithm: keep doubling the allocated buffer size
-   * until the output fits. Based on code by Darren Salt.
-   */
-  char *buf = NULL;
-  int buf_size = 128;
-  
-  for (;;)
-  {
-    va_list args;
-    int out_len;
-
-    buf_size *= 2;
-
-    buf = realloc(buf, buf_size);
-    if (!buf)
-      FatalError("Out of memory (formatting string)");
-
-    va_start(args, str);
-    out_len = _vsnprintf(buf, buf_size, str, args);
-    va_end(args);
-
-    // old versions of vsnprintf() simply return -1 when
-    // the output doesn't fit.
-    if (out_len < 0 || out_len >= buf_size)
-      continue;
-
-    return buf;
-  }
-}
-
 int UtilStrCaseCmp(const char *A, const char *B)
 {
   for (; *A || *B; A++, B++)
@@ -212,7 +174,5 @@ angle_g UtilComputeAngle(float_g dx, float_g dy)
 }
 
 
-//------------------------------------------------------------------------
-//  Adler-32 CHECKSUM Code
 //------------------------------------------------------------------------
 

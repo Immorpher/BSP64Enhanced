@@ -18,8 +18,8 @@
 //
 //------------------------------------------------------------------------
 
-#ifndef __GLBSP_REJECT_H__
-#define __GLBSP_REJECT_H__
+#ifndef BSP64_REJECT_H
+#define BSP64_REJECT_H
 
 #include "structs.h"
 #include "level.h"
@@ -27,4 +27,4 @@
 // Preserve a valid REJECT when requested, otherwise rebuild it.
 void PutReject(void);
 
-#endif /* __GLBSP_REJECT_H__ */
+#endif /* BSP64_REJECT_H */

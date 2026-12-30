@@ -174,13 +174,8 @@ void FreeSuper(superblock_t *block)
 {
   int num;
 
-  if (block->segs)
-#if 0  // this can happen, but only under abnormal circumstances, in
-       // particular when the node-building was cancelled by the GUI.
-    InternalError("FreeSuper: block contains segs");
-#else
-    block->segs = NULL;
-#endif
+  // SEGS are owned by the level; free only their spatial container.
+  block->segs = NULL;
 
   // recursively handle sub-blocks
   for (num=0; num < 2; num++)
@@ -397,7 +392,6 @@ superblock_t *CreateSegs(void)
 
   // step through linedefs and get side numbers
 
-  DisplayTicker();
 
   for (i=0; i < num_linedefs; i++)
   {
@@ -1500,7 +1494,7 @@ static void FitPartition(node_t *node, seg_t *best,
 //
 // BuildNodes
 //
-glbsp_ret_e BuildNodes(superblock_t *seg_list, 
+build_result_t BuildNodes(superblock_t *seg_list,
     node_t ** N, subsec_t ** S, int depth, const bbox_t *bbox)
 {
   node_t *node;
@@ -1516,13 +1510,10 @@ glbsp_ret_e BuildNodes(superblock_t *seg_list,
 
   intersection_t *cut_list;
 
-  glbsp_ret_e ret;
+  build_result_t ret;
 
   *N = NULL;
   *S = NULL;
-
-  if (cur_comms->cancelled)
-    return GLBSP_E_Cancelled;
 
 # if DEBUG_BUILDER
   PrintDebug("Build: BEGUN @ %d\n", depth);
@@ -1534,9 +1525,6 @@ glbsp_ret_e BuildNodes(superblock_t *seg_list,
 
   if (best == NULL)
   {
-    if (cur_comms->cancelled)
-      return GLBSP_E_Cancelled;
-
     if (!cur_info || !cur_info->n64 ||
         N64SubsecFits(seg_list, &n64_bad_x, &n64_bad_y,
                       &n64_over_x, &n64_over_y))
@@ -1546,7 +1534,7 @@ glbsp_ret_e BuildNodes(superblock_t *seg_list,
 #     endif
 
       *S = CreateSubsec(seg_list);
-      return GLBSP_E_OK;
+      return BUILD_OK;
     }
 
     if (!N64MakePartition(seg_list, &n64_part, &n64_start, &n64_end,
@@ -1556,7 +1544,7 @@ glbsp_ret_e BuildNodes(superblock_t *seg_list,
           "The subsector is too small to cut on the axis that overflows.",
           (bbox->minx + bbox->maxx) / 2.0,
           (bbox->miny + bbox->maxy) / 2.0);
-      return GLBSP_E_Unknown;
+      return BUILD_ERROR;
     }
 
     best = &n64_part;
@@ -1590,7 +1578,6 @@ glbsp_ret_e BuildNodes(superblock_t *seg_list,
   if (lefts->real_num + lefts->mini_num == 0)
     InternalError("Separated seg-list has no LEFT side");
 
-  DisplayTicker();
 
   /* -n64: every subsector needs a real seg (the engine reads its sector from
      one).  If this artificial cut would leave one side with only minisegs, the
@@ -1656,7 +1643,7 @@ glbsp_ret_e BuildNodes(superblock_t *seg_list,
       &node->l.bounds);
   FreeSuper(lefts);
 
-  if (ret != GLBSP_E_OK)
+  if (ret != BUILD_OK)
   {
     FreeSuper(rights);
     return ret;
@@ -1686,7 +1673,6 @@ void ClockwiseBspTree(node_t *root)
 
   (void) root;
 
-  DisplayTicker();
 
   for (i=0; i < num_subsecs; i++)
   {
@@ -1759,7 +1745,6 @@ void NormaliseBspTree(node_t *root)
 
   (void) root;
 
-  DisplayTicker();
 
   // unlink all minisegs from each subsector:
 
@@ -2011,7 +1996,7 @@ long ComputeTreeScore(void)
   {
     vertex_t *v = LookupVertex(i);
 
-    if ((v->index & IS_GL_VERTEX) && v->used)
+    if (v->generated && v->used)
       score += sizeof(raw_vertex_t);
   }
 
@@ -2045,7 +2030,6 @@ void CompactBspTree(node_t *root)
 
   (void) root;
 
-  DisplayTicker();
 
   for (i=0; i < num_vertices; i++)
     LookupVertex(i)->used = 0;

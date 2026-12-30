@@ -63,7 +63,7 @@ void FatalError(const char *str, ...)
   _vsnprintf(message_buf, sizeof(message_buf), str, args);
   va_end(args);
 
-  (* cur_funcs->fatal_error)("\nError: *** %s ***\n\n", message_buf);
+  TextFatalError("\nError: *** %s ***\n\n", message_buf);
 }
 
 //
@@ -77,7 +77,7 @@ void InternalError(const char *str, ...)
   _vsnprintf(message_buf, sizeof(message_buf), str, args);
   va_end(args);
 
-  (* cur_funcs->fatal_error)("\nINTERNAL ERROR: *** %s ***\n\n", message_buf);
+  TextFatalError("\nINTERNAL ERROR: *** %s ***\n\n", message_buf);
 }
 
 int trial_mute = 0;
@@ -96,7 +96,7 @@ void PrintMsg(const char *str, ...)
   _vsnprintf(message_buf, sizeof(message_buf), str, args);
   va_end(args);
 
-  (* cur_funcs->print_msg)("%s", message_buf);
+  TextPrintMsg("%s", message_buf);
 
 #if DEBUG_ENABLED
   PrintDebug(">>> %s", message_buf);
@@ -118,7 +118,7 @@ void PrintVerbose(const char *str, ...)
   va_end(args);
 
   if (! cur_info->quiet)
-    (* cur_funcs->print_msg)("%s", message_buf);
+    TextPrintMsg("%s", message_buf);
 
 #if DEBUG_ENABLED
   PrintDebug(">>> %s", message_buf);
@@ -139,9 +139,9 @@ void PrintWarn(const char *str, ...)
   _vsnprintf(message_buf, sizeof(message_buf), str, args);
   va_end(args);
 
-  (* cur_funcs->print_msg)("Warning: %s", message_buf);
+  TextPrintMsg("Warning: %s", message_buf);
 
-  cur_comms->total_big_warn++;
+  cur_state->total_big_warn++;
 
 #if DEBUG_ENABLED
   PrintDebug("Warning: %s", message_buf);
@@ -163,9 +163,9 @@ void PrintMiniWarn(const char *str, ...)
   va_end(args);
 
   if (cur_info->mini_warnings)
-    (* cur_funcs->print_msg)("Warning: %s", message_buf);
+    TextPrintMsg("Warning: %s", message_buf);
 
-  cur_comms->total_small_warn++;
+  cur_state->total_small_warn++;
 
 #if DEBUG_ENABLED
   PrintDebug("MiniWarn: %s", message_buf);
@@ -183,9 +183,9 @@ void SetErrorMsg(const char *str, ...)
   _vsnprintf(message_buf, sizeof(message_buf), str, args);
   va_end(args);
 
-  GlbspFree(cur_comms->message);
+  BuildFreeString(cur_state->message);
 
-  cur_comms->message = GlbspStrDup(message_buf);
+  cur_state->message = BuildStrDup(message_buf);
 }
 
 
@@ -353,9 +353,9 @@ static int DefaultThreads(void)
   return n;
 }
 
-// The calling thread is worker zero. If thread creation fails, existing
+// The calling thread also drains the queue. If thread creation fails, existing
 // workers still drain the shared queue.
-void RunWorkers(void *(*worker)(void *), void *arg, int jobs, boolean_g indexed)
+void RunWorkers(void *(*worker)(void *), void *arg, int jobs)
 {
   pthread_t threads[MAX_THREADS];
   int t, started = 0, count = DefaultThreads();
@@ -364,12 +364,12 @@ void RunWorkers(void *(*worker)(void *), void *arg, int jobs, boolean_g indexed)
   for (t = 1; t < count; t++)
   {
     if (pthread_create(&threads[started], NULL, worker,
-                       indexed ? (void *)(size_t)t : arg) != 0)
+                       arg) != 0)
       break;
     started++;
   }
 
-  worker(indexed ? (void *)(size_t)0 : arg);
+  worker(arg);
   for (t = 0; t < started; t++)
     pthread_join(threads[t], NULL);
 }

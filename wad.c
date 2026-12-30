@@ -29,8 +29,6 @@
 #include <limits.h>
 #include <errno.h>
 
-//#include <zlib.h>
-
 #include "blockmap.h"
 #include "level.h"
 #include "node.h"
@@ -146,13 +144,11 @@ static INLINE_G void AddLevelName(const char *name)
 //
 // Create new level information
 //
-static level_t *NewLevel(int flags)
+static level_t *NewLevel(void)
 {
   level_t *cur;
 
   cur = UtilCalloc(sizeof(level_t));
-
-  cur->flags = flags;
 
   return cur;
 }
@@ -171,7 +167,6 @@ static lump_t *NewLump(char *name)
 
   cur->name = name;
   cur->start = cur->new_start = -1;
-  cur->flags = LUMP_NEW;
   cur->length = 0;
   cur->space = 0;
   cur->data = NULL;
@@ -274,7 +269,6 @@ static void ReadDirEntry(void)
   raw_wad_entry_t entry;
   lump_t *lump;
   
-  DisplayTicker();
 
   len = fread(&entry, sizeof(entry), 1, in_file);
 
@@ -357,13 +351,12 @@ static void DetermineLevelNames(void)
 //
 static void ProcessDirEntry(lump_t *lump)
 {
-  DisplayTicker();
 
   // --- LEVEL MARKERS ---
 
   if (CheckLevelName(lump->name))
   {
-    /* NOTE !  Level marks can have data (in Hexen anyway) */
+    /* Preserve any data in the level marker as well. */
     if (cur_info->load_all)
       lump->flags |= LUMP_READ_ME;
     else
@@ -371,7 +364,7 @@ static void ProcessDirEntry(lump_t *lump)
 
     // OK, start a new level
 
-    lump->lev_info = NewLevel(0);
+    lump->lev_info = NewLevel();
 
     wad.current_level = lump;
 
@@ -501,9 +494,8 @@ static void ReadLumpData(lump_t *lump)
 {
   size_t len;
 
-  cur_comms->file_pos++;
-  DisplaySetBar(1, cur_comms->file_pos);
-  DisplayTicker();
+  cur_state->file_pos++;
+  ProgressSet(cur_state->file_pos);
 
 # if DEBUG_LUMP
   PrintDebug("Reading... %s (%d)\n", lump->name, lump->length);
@@ -565,26 +557,24 @@ static int ReadAllLumps(void)
 
 
 //
-// CountLumpTypes
+// CountLumpsToRead
 //
-// Returns number of entries with matching flags.  Used to predict how
-// many ReadLumpData() or WriteLumpData() calls will be made (for the
-// progress bars).
+// Number of entries to load (for the read progress indicator).
 //
-static int CountLumpTypes(int flag_mask, int flag_match)
+static int CountLumpsToRead(void)
 {
   lump_t *cur, *L;
   int count = 0;
 
   for (cur=wad.dir_head; cur; cur=cur->next)
   {
-    if ((cur->flags & flag_mask) == flag_match)
+    if (cur->flags & LUMP_READ_ME)
       count++;
 
     if (cur->lev_info)
     {
       for (L=cur->lev_info->children; L; L=L->next)
-        if ((L->flags & flag_mask) == flag_match)
+        if (L->flags & LUMP_READ_ME)
           count++;
     }
   }
@@ -688,9 +678,6 @@ static void RecomputeDirectory(void)
 
   for (cur=wad.dir_head; cur; cur=cur->next)
   {
-    if (cur->flags & LUMP_IGNORE_ME)
-      continue;
-
     cur->new_start = wad.dir_start;
 
     wad.dir_start += ALIGN_LEN(cur->length);
@@ -704,9 +691,6 @@ static void RecomputeDirectory(void)
 
       for (L=lev->children; L; L=L->next)
       {
-        if (L->flags & LUMP_IGNORE_ME)
-          continue;
-
         L->new_start = wad.dir_start;
 
         wad.dir_start += ALIGN_LEN(L->length);
@@ -725,9 +709,8 @@ static void WriteLumpData(lump_t *lump)
   size_t len;
   int align_size;
 
-  cur_comms->file_pos++;
-  DisplaySetBar(1, cur_comms->file_pos);
-  DisplayTicker();
+  cur_state->file_pos++;
+  ProgressSet(cur_state->file_pos);
 
 # if DEBUG_LUMP
   if (lump->flags & LUMP_COPY_ME)
@@ -783,9 +766,6 @@ static int WriteAllLumps(void)
 
   for (cur=wad.dir_head; cur; cur=cur->next)
   {
-    if (cur->flags & LUMP_IGNORE_ME)
-      continue;
-
     WriteLumpData(cur);
     count++;
 
@@ -793,9 +773,6 @@ static int WriteAllLumps(void)
     {
       for (L=cur->lev_info->children; L; L=L->next)
       {
-        if (L->flags & LUMP_IGNORE_ME)
-          continue;
-
         WriteLumpData(L);
         count++;
       }
@@ -816,7 +793,6 @@ static void WriteDirEntry(lump_t *lump)
   size_t len;
   raw_wad_entry_t entry;
 
-  DisplayTicker();
 
   // lump names are NUL terminated strings which may be shorter than 8
   // chars: copy only the string and zero-pad (do not read past it).
@@ -853,9 +829,6 @@ static int WriteDirectory(void)
 
   for (cur=wad.dir_head; cur; cur=cur->next)
   {
-    if (cur->flags & LUMP_IGNORE_ME)
-      continue;
-
     WriteDirEntry(cur);
     count++;
 
@@ -870,9 +843,6 @@ static int WriteDirectory(void)
     {
       for (L=cur->lev_info->children; L; L=L->next)
       {
-        if (cur->flags & LUMP_IGNORE_ME)
-          continue;
-
 #       if DEBUG_DIR
         PrintDebug("Write dir... |--- %s\n", L->name);
 #       endif
@@ -1040,10 +1010,9 @@ void RemoveLevelLump(const char *name)
 //
 // ReadWadFile
 //
-glbsp_ret_e ReadWadFile(const char *filename)
+build_result_t ReadWadFile(const char *filename)
 {
   int check;
-  char *read_msg;
 
   // open input wad file & read header
   in_file = fopen(filename, "rb");
@@ -1056,13 +1025,13 @@ glbsp_ret_e ReadWadFile(const char *filename)
       SetErrorMsg("Cannot open WAD file: %s [%s]", filename, 
           strerror(errno));
 
-    return GLBSP_E_ReadError;
+    return BUILD_READ_ERROR;
   }
   
   if (! ReadHeader(filename))
   {
     fclose(in_file);
-    return GLBSP_E_ReadError;
+    return BUILD_READ_ERROR;
   }
 
   PrintMsg("Opened %cWAD file : %s\n", (wad.kind == IWAD) ? 'I' : 'P', 
@@ -1073,18 +1042,9 @@ glbsp_ret_e ReadWadFile(const char *filename)
   // read directory
   ReadDirectory();
 
-  DisplayOpen(DIS_FILEPROGRESS);
-  DisplaySetTitle("glBSP Reading Wad");
-  
-  read_msg = UtilFormat("Reading: %s", filename);
+  ProgressStart(CountLumpsToRead());
 
-  DisplaySetBarText(1, read_msg);
-  DisplaySetBarLimit(1, CountLumpTypes(LUMP_READ_ME, LUMP_READ_ME));
-  DisplaySetBar(1, 0);
-
-  UtilFree(read_msg);
-
-  cur_comms->file_pos = 0;
+  cur_state->file_pos = 0;
 
   // now read lumps
   check = ReadAllLumps();
@@ -1095,19 +1055,18 @@ glbsp_ret_e ReadWadFile(const char *filename)
   
   wad.current_level = NULL;
 
-  DisplayClose();
+  ProgressEnd();
 
-  return GLBSP_E_OK;
+  return BUILD_OK;
 }
 
 
 //
 // WriteWadFile
 //
-glbsp_ret_e WriteWadFile(const char *filename)
+build_result_t WriteWadFile(const char *filename)
 {
   int check1, check2;
-  char *write_msg;
 
   PrintMsg("\n");
   PrintMsg("Saving WAD as %s\n", filename);
@@ -1122,28 +1081,19 @@ glbsp_ret_e WriteWadFile(const char *filename)
     SetErrorMsg("Cannot create WAD file: %s [%s]", filename,
         strerror(errno));
 
-    return GLBSP_E_WriteError;
+    return BUILD_WRITE_ERROR;
   }
 
   WriteHeader();
 
-  DisplayOpen(DIS_FILEPROGRESS);
-  DisplaySetTitle("glBSP Writing Wad");
-  
-  write_msg = UtilFormat("Writing: %s", filename);
+  ProgressStart(wad.num_entries);
 
-  DisplaySetBarText(1, write_msg);
-  DisplaySetBarLimit(1, CountLumpTypes(LUMP_IGNORE_ME, 0));
-  DisplaySetBar(1, 0);
-
-  UtilFree(write_msg);
-
-  cur_comms->file_pos = 0;
+  cur_state->file_pos = 0;
 
   // now write all the lumps to the output wad
   check1 = WriteAllLumps();
 
-  DisplayClose();
+  ProgressEnd();
 
   // finally, write out the directory
   check2 = WriteDirectory();
@@ -1152,7 +1102,7 @@ glbsp_ret_e WriteWadFile(const char *filename)
     InternalError("Write directory count consistency failure (%d,%d,%d)",
       check1, check2, wad.num_entries);
 
-  return GLBSP_E_OK;
+  return BUILD_OK;
 }
 
 

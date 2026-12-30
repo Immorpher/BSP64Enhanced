@@ -22,22 +22,15 @@
 #define __CMDLINE_DISPLAY_H__
 
 
-extern const nodebuildfuncs_t cmdline_funcs;
-
 void TextStartup(void);
-void TextShutdown(void);
 void TextDisableProgress(void);
 
-void TextFatalError(const char *str, ...) GCCATTR((format (printf, 1, 2)));
+void TextFatalError(const char *str, ...) GCCATTR((format (printf, 1, 2), noreturn));
 void TextPrintMsg(const char *str, ...) GCCATTR((format (printf, 1, 2)));
-void TextTicker(void);
 
-boolean_g TextDisplayOpen(displaytype_e type);
-void TextDisplaySetTitle(const char *str);
-void TextDisplaySetBar(int barnum, int count);
-void TextDisplaySetBarLimit(int barnum, int limit);
-void TextDisplaySetBarText(int barnum, const char *str);
-void TextDisplayClose(void);
-
+// One console progress indicator, reused for reading, building and writing.
+void ProgressStart(int limit);
+void ProgressSet(int count);
+void ProgressEnd(void);
 
 #endif /* __CMDLINE_DISPLAY_H__ */

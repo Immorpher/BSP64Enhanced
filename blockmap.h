@@ -18,8 +18,8 @@
 //
 //------------------------------------------------------------------------
 
-#ifndef __GLBSP_BLOCKMAP_H__
-#define __GLBSP_BLOCKMAP_H__
+#ifndef BSP64_BLOCKMAP_H
+#define BSP64_BLOCKMAP_H
 
 #include "structs.h"
 #include "level.h"
@@ -41,4 +41,4 @@ int CheckLinedefInsideBox(int xmin, int ymin, int xmax, int ymax,
     int x1, int y1, int x2, int y2);
 
 
-#endif /* __GLBSP_BLOCKMAP_H__ */
+#endif /* BSP64_BLOCKMAP_H */

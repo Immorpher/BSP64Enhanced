@@ -18,7 +18,7 @@
 //
 //------------------------------------------------------------------------
 
-#include "glbsp.h"
+#include "builder.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,8 +32,8 @@
 #include "display.h"
 
 
-static nodebuildinfo_t info;
-static volatile nodebuildcomms_t comms;
+static build_options_t info;
+static build_state_t comms;
 
 
 /* ----- user information ----------------------------- */
@@ -81,7 +81,7 @@ static void ShowOptions(void)
     "\n"
     "General Options:\n"
     "  -q  -quiet         Quieter output, no level stats\n"
-    "  -f  -fast          Reuse original nodes to build faster\n"
+    "  -f  -fast          Use faster partition selection; skip trial and origin searches\n"
     "  -w  -warn          Show extra warning messages\n"
     "  -xr -noreject      Don't clobber the REJECT map\n"
     "  -n  -n64           Split subsectors to prevent N64 texture distortion\n"
@@ -138,7 +138,7 @@ static void AddArg(const char *str)
   if (resp_argc >= RESP_MAX_ARGS)
     TextFatalError("Error: Too many options! (limit is %d)\n", RESP_MAX_ARGS);
 
-  resp_argv[resp_argc++] = GlbspStrDup(str);
+  resp_argv[resp_argc++] = BuildStrDup(str);
 }
 
 static void ProcessResponseFile(const char *filename)
@@ -221,7 +221,7 @@ static void FreeArgumentList(void)
 {
   while (--resp_argc >= 0)
   {
-    GlbspFree(resp_argv[resp_argc]);
+    BuildFreeString(resp_argv[resp_argc]);
   }
 }
 
@@ -242,7 +242,6 @@ int main(int argc, char **argv)
   if (argc <= 0)
   {
     ShowInfo();
-    TextShutdown();
     exit(1);
   }
 
@@ -251,7 +250,6 @@ int main(int argc, char **argv)
       strcmp(argv[0], "-HELP") == 0 || strcmp(argv[0], "--HELP") == 0)
   {
     ShowOptions();
-    TextShutdown();
     exit(1);
   }
 
@@ -260,7 +258,7 @@ int main(int argc, char **argv)
   info  = default_buildinfo;
   comms = default_buildcomms;
 
-  if (GLBSP_E_OK != GlbspParseArgs(&info, &comms, resp_argv, resp_argc))
+  if (BUILD_OK != ParseBuildArgs(&info, &comms, resp_argv, resp_argc))
   {
     TextFatalError("Error: %s\n", comms.message ? comms.message : 
         "(Unknown error when parsing args)");
@@ -270,7 +268,7 @@ int main(int argc, char **argv)
   {
     int ext_j;
 
-    /* catch this mistake: glbsp in.wad out.wad (forget the -o) */
+    /* Catch a missing -o before the output filename. */
 
     if (info.input_file && info.extra_files[0] && ! info.extra_files[1] &&
         FileExists(info.input_file) && ! FileExists(info.extra_files[0]))
@@ -299,7 +297,7 @@ int main(int argc, char **argv)
 
   for (;;)
   {
-    if (GLBSP_E_OK != GlbspCheckInfo(&info, &comms)) 
+    if (BUILD_OK != CheckBuildInfo(&info, &comms))
     {
       TextFatalError("Error: %s\n", comms.message ? comms.message : 
           "(Unknown error when checking args)");
@@ -308,7 +306,7 @@ int main(int argc, char **argv)
     if (info.no_progress)
       TextDisableProgress();
 
-    if (GLBSP_E_OK != GlbspBuildNodes(&info, &cmdline_funcs, &comms))
+    if (BUILD_OK != BuildWadNodes(&info, &comms))
     {
       TextFatalError("Error: %s\n", comms.message ? comms.message : 
           "(Unknown error during build)");
@@ -321,16 +319,15 @@ int main(int argc, char **argv)
 
     ShowDivider();
 
-    GlbspFree(info.input_file);
-    GlbspFree(info.output_file);
+    BuildFreeString(info.input_file);
+    BuildFreeString(info.output_file);
 
-    info.input_file  = GlbspStrDup(info.extra_files[extra_idx]);
+    info.input_file  = BuildStrDup(info.extra_files[extra_idx]);
     info.output_file = NULL;
 
     extra_idx++;
   }
 
-  TextShutdown();
   FreeArgumentList();
 
   return 0;

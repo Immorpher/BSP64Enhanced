@@ -1,5 +1,5 @@
 //------------------------------------------------------------------------
-// MAIN : Main program for glBSP
+// BUILDER : Doom 64 node-building driver
 //------------------------------------------------------------------------
 //
 //  GL-Friendly Node Builder (C) 2000-2007 Andrew Apted
@@ -39,13 +39,12 @@
 #include "false_surface.h"
 
 
-const nodebuildinfo_t *cur_info = NULL;
-const nodebuildfuncs_t *cur_funcs = NULL;
-volatile nodebuildcomms_t *cur_comms = NULL;
+const build_options_t *cur_info = NULL;
+build_state_t *cur_state = NULL;
 
 
 
-const nodebuildinfo_t default_buildinfo =
+const build_options_t default_buildinfo =
 {
   NULL,    // input_file
   NULL,    // output_file
@@ -77,11 +76,9 @@ const nodebuildinfo_t default_buildinfo =
   FALSE    // same_filenames
 };
 
-const nodebuildcomms_t default_buildcomms =
+const build_state_t default_buildcomms =
 {
   NULL,    // message
-  FALSE,   // cancelled
-
   0, 0,    // total warnings
   0, 0     // build and file positions
 };
@@ -91,7 +88,7 @@ const nodebuildcomms_t default_buildcomms =
 
 #define EXTRA_BLOCK  10  /* includes terminating NULL */
 
-static void AddExtraFile(nodebuildinfo_t *info, const char *str)
+static void AddExtraFile(build_options_t *info, const char *str)
 {
   int count = 0;
   int space;
@@ -134,15 +131,15 @@ static void AddExtraFile(nodebuildinfo_t *info, const char *str)
     HANDLE_BOOLEAN(abbrev, field)  \
     HANDLE_BOOLEAN(name, field)
 
-glbsp_ret_e GlbspParseArgs(nodebuildinfo_t *info, 
-    volatile nodebuildcomms_t *comms,
+build_result_t ParseBuildArgs(build_options_t *info,
+    build_state_t *comms,
     const char ** argv, int argc)
 {
   const char *opt_str;
   int num_files = 0;
   int got_output = FALSE;
 
-  cur_comms = comms;
+  cur_state = comms;
   SetErrorMsg("(Unknown Problem)");
 
   while (argc > 0)
@@ -154,18 +151,18 @@ glbsp_ret_e GlbspParseArgs(nodebuildinfo_t *info,
       if (got_output)
       {
         SetErrorMsg("Input filenames must precede the -o option");
-        cur_comms = NULL;
-        return GLBSP_E_BadArgs;
+        cur_state = NULL;
+        return BUILD_BAD_ARGS;
       }
 
       if (num_files >= 1)
       {
-        AddExtraFile(info, GlbspStrDup(argv[0]));
+        AddExtraFile(info, BuildStrDup(argv[0]));
       }
       else
       {
-        GlbspFree(info->input_file);
-        info->input_file = GlbspStrDup(argv[0]);
+        BuildFreeString(info->input_file);
+        info->input_file = BuildStrDup(argv[0]);
       }
 
       num_files++;
@@ -187,26 +184,26 @@ glbsp_ret_e GlbspParseArgs(nodebuildinfo_t *info,
       if (got_output)
       {
         SetErrorMsg("The -o option cannot be used more than once");
-        cur_comms = NULL;
-        return GLBSP_E_BadArgs;
+        cur_state = NULL;
+        return BUILD_BAD_ARGS;
       }
 
       if (num_files >= 2)
       {
         SetErrorMsg("Cannot use -o with multiple input files.");
-        cur_comms = NULL;
-        return GLBSP_E_BadArgs;
+        cur_state = NULL;
+        return BUILD_BAD_ARGS;
       }
 
       if (argc < 2 || argv[1][0] == '-')
       {
         SetErrorMsg("Missing filename for the -o option");
-        cur_comms = NULL;
-        return GLBSP_E_BadArgs;
+        cur_state = NULL;
+        return BUILD_BAD_ARGS;
       }
 
-      GlbspFree(info->output_file);
-      info->output_file = GlbspStrDup(argv[1]);
+      BuildFreeString(info->output_file);
+      info->output_file = BuildStrDup(argv[1]);
 
       got_output = TRUE;
 
@@ -220,8 +217,8 @@ glbsp_ret_e GlbspParseArgs(nodebuildinfo_t *info,
       if (argc < 2)
       {
         SetErrorMsg("Missing factor value");
-        cur_comms = NULL;
-        return GLBSP_E_BadArgs;
+        cur_state = NULL;
+        return BUILD_BAD_ARGS;
       }
 
       info->factor = (int) strtol(argv[1], NULL, 10);
@@ -237,8 +234,8 @@ glbsp_ret_e GlbspParseArgs(nodebuildinfo_t *info,
       if (argc < 2)
       {
         SetErrorMsg("Missing maxblock value");
-        cur_comms = NULL;
-        return GLBSP_E_BadArgs;
+        cur_state = NULL;
+        return BUILD_BAD_ARGS;
       }
 
       info->block_limit = (int) strtol(argv[1], NULL, 10);
@@ -278,18 +275,18 @@ glbsp_ret_e GlbspParseArgs(nodebuildinfo_t *info,
 
     SetErrorMsg("Unknown option: %s", argv[0]);
 
-    cur_comms = NULL;
-    return GLBSP_E_BadArgs;
+    cur_state = NULL;
+    return BUILD_BAD_ARGS;
   }
 
-  cur_comms = NULL;
-  return GLBSP_E_OK;
+  cur_state = NULL;
+  return BUILD_OK;
 }
 
-glbsp_ret_e GlbspCheckInfo(nodebuildinfo_t *info,
-    volatile nodebuildcomms_t *comms)
+build_result_t CheckBuildInfo(build_options_t *info,
+    build_state_t *comms)
 {
-  cur_comms = comms;
+  cur_state = comms;
   SetErrorMsg("(Unknown Problem)");
 
   info->same_filenames = FALSE;
@@ -298,7 +295,7 @@ glbsp_ret_e GlbspCheckInfo(nodebuildinfo_t *info,
   if (!info->input_file || info->input_file[0] == 0)
   {
     SetErrorMsg("Missing input filename !");
-    return GLBSP_E_BadArgs;
+    return BUILD_BAD_ARGS;
   }
 
   if (!info->output_file || info->output_file[0] == 0)
@@ -307,7 +304,7 @@ glbsp_ret_e GlbspCheckInfo(nodebuildinfo_t *info,
     char buffer[512];
     char *dot_pos;
 
-    GlbspFree(info->output_file);
+    BuildFreeString(info->output_file);
 
     strncpy(buffer, info->input_file, 480);
     buffer[480] = 0;
@@ -319,7 +316,7 @@ glbsp_ret_e GlbspCheckInfo(nodebuildinfo_t *info,
 
     strcat(buffer, "_nodes.wad");
 
-    info->output_file = GlbspStrDup(buffer);
+    info->output_file = BuildStrDup(buffer);
     info->missing_output = TRUE;
   }
 
@@ -333,23 +330,23 @@ glbsp_ret_e GlbspCheckInfo(nodebuildinfo_t *info,
   {
     info->factor = DEFAULT_FACTOR;
     SetErrorMsg("Bad factor value !");
-    return GLBSP_E_BadInfoFixed;
+    return BUILD_BAD_INFO;
   }
 
   if (info->block_limit < 1000 || info->block_limit > 64000)
   {
     info->block_limit = DEFAULT_BLOCK_LIMIT;
     SetErrorMsg("Bad blocklimit value !");
-    return GLBSP_E_BadInfoFixed;
+    return BUILD_BAD_INFO;
   }
 
-  return GLBSP_E_OK;
+  return BUILD_OK;
 }
 
 
 /* ----- memory functions --------------------------- */
 
-const char *GlbspStrDup(const char *str)
+const char *BuildStrDup(const char *str)
 {
   if (! str)
     return NULL;
@@ -357,7 +354,7 @@ const char *GlbspStrDup(const char *str)
   return UtilStrDup(str);
 }
 
-void GlbspFree(const char *str)
+void BuildFreeString(const char *str)
 {
   if (! str)
     return;
@@ -371,24 +368,20 @@ void GlbspFree(const char *str)
 // Builds the level once with the given cost preset.  When 'final' is
 // FALSE nothing is written: the estimated size of the tree dependent
 // lumps is returned in *score instead.
-static glbsp_ret_e BuildLevelOnce(int preset, int final, long *score)
+static build_result_t BuildLevelOnce(int preset, int final, long *score)
 {
   superblock_t *seg_list;
   bbox_t seg_bbox;
   node_t *root_node;
   subsec_t *root_sub;
 
-  glbsp_ret_e ret;
-
-  if (cur_comms->cancelled)
-    return GLBSP_E_Cancelled;
+  build_result_t ret;
 
   trial_mute = (final ? 0 : 1);
 
-  DisplaySetBarLimit(1, 1000);
-  DisplaySetBar(1, 0);
+  ProgressStart(1000);
 
-  cur_comms->build_pos = 0;
+  cur_state->build_pos = 0;
 
   LoadLevel();
 
@@ -405,7 +398,7 @@ static glbsp_ret_e BuildLevelOnce(int preset, int final, long *score)
   ret = BuildNodes(seg_list, &root_node, &root_sub, 0, &seg_bbox);
   FreeSuper(seg_list);
 
-  if (ret == GLBSP_E_OK)
+  if (ret == BUILD_OK)
   {
     ClockwiseBspTree(root_node);
     CompactBspTree(root_node);
@@ -420,7 +413,7 @@ static glbsp_ret_e BuildLevelOnce(int preset, int final, long *score)
     else
     {
       PrintVerbose("Built %d NODES, %d SSECTORS, %d SEGS, %d VERTEXES\n",
-          num_nodes, num_subsecs, num_segs, num_normal_vert + num_gl_vert);
+          num_nodes, num_subsecs, num_segs, num_vertices);
 
       if (root_node)
         PrintVerbose("Heights of left and right subtrees = (%d,%d)\n",
@@ -446,14 +439,14 @@ static glbsp_ret_e BuildLevelOnce(int preset, int final, long *score)
 // fraction of a percent), while each extra trial costs seconds there.
 #define TRIALS_LINEDEF_LIMIT  4000
 
-static glbsp_ret_e HandleLevel(void)
+static build_result_t HandleLevel(void)
 {
-  glbsp_ret_e ret;
+  build_result_t ret;
 
   int best_preset = 0;
 
   ret = FalseSurfaceCheck();
-  if (ret != GLBSP_E_OK || cur_info->unbake) return ret;
+  if (ret != BUILD_OK || cur_info->unbake) return ret;
 
   // Unless the user picked a split cost with -c (or asked for -fast or
   // -notrials), the tree is built with the trial cost presets, and the
@@ -477,8 +470,8 @@ static glbsp_ret_e HandleLevel(void)
       long best_score = 0;
       int i;
 
-      int saved_small = cur_comms->total_small_warn;
-      int saved_big   = cur_comms->total_big_warn;
+      int saved_small = cur_state->total_small_warn;
+      int saved_big   = cur_state->total_big_warn;
 
       for (i=1; i <= last; i++)
       {
@@ -486,7 +479,7 @@ static glbsp_ret_e HandleLevel(void)
 
         ret = BuildLevelOnce(i, FALSE, &score);
 
-        if (ret != GLBSP_E_OK)
+        if (ret != BUILD_OK)
           return ret;
 
         if (i == 1 || score < best_score)
@@ -496,8 +489,8 @@ static glbsp_ret_e HandleLevel(void)
         }
       }
 
-      cur_comms->total_small_warn = saved_small;
-      cur_comms->total_big_warn   = saved_big;
+      cur_state->total_small_warn = saved_small;
+      cur_state->total_big_warn   = saved_big;
     }
   }
 
@@ -512,29 +505,23 @@ static glbsp_ret_e HandleLevel(void)
 
 /* ----- main routine -------------------------------------- */
 
-glbsp_ret_e GlbspBuildNodes(const nodebuildinfo_t *info,
-    const nodebuildfuncs_t *funcs, volatile nodebuildcomms_t *comms)
+build_result_t BuildWadNodes(const build_options_t *info,
+    build_state_t *comms)
 {
-  char *file_msg;
-
-  glbsp_ret_e ret = GLBSP_E_OK;
+  build_result_t ret = BUILD_OK;
 
   cur_info  = info;
-  cur_funcs = funcs;
-  cur_comms = comms;
+  cur_state = comms;
 
-  cur_comms->total_big_warn = 0;
-  cur_comms->total_small_warn = 0;
-
-  // clear cancelled flag
-  comms->cancelled = FALSE;
+  cur_state->total_big_warn = 0;
+  cur_state->total_small_warn = 0;
 
   // sanity check
   if (!cur_info->input_file  || cur_info->input_file[0] == 0 ||
       !cur_info->output_file || cur_info->output_file[0] == 0)
   {
     SetErrorMsg("INTERNAL ERROR: Missing in/out filename !");
-    return GLBSP_E_BadArgs;
+    return BUILD_BAD_ARGS;
   }
 
   InitDebug();
@@ -549,7 +536,7 @@ glbsp_ret_e GlbspBuildNodes(const nodebuildinfo_t *info,
   // opens and reads directory from the input wad
   ret = ReadWadFile(cur_info->input_file);
 
-  if (ret != GLBSP_E_OK)
+  if (ret != BUILD_OK)
   {
     TermDebug();
     return ret;
@@ -561,48 +548,33 @@ glbsp_ret_e GlbspBuildNodes(const nodebuildinfo_t *info,
     TermDebug();
 
     SetErrorMsg("No levels found in wad !");
-    return GLBSP_E_Unknown;
+    return BUILD_ERROR;
   }
    
   PrintMsg("\n");
   PrintVerbose("Creating nodes using tunable factor of %d\n", info->factor);
 
-  DisplayOpen(DIS_BUILDPROGRESS);
-  DisplaySetTitle("glBSP Build Progress");
-
-  file_msg = UtilFormat("File: %s", cur_info->input_file);
- 
-  DisplaySetBarText(2, file_msg);
-  DisplaySetBarLimit(2, CountLevels() * 10);
-  DisplaySetBar(2, 0);
-
-  UtilFree(file_msg);
-  
-  cur_comms->file_pos = 0;
-  
   // loop over each level in the wad
   while (FindNextLevel())
   {
     ret = HandleLevel();
     FalseSurfaceClearRecovery();
 
-    if (ret != GLBSP_E_OK)
+    if (ret != BUILD_OK)
       break;
 
-    cur_comms->file_pos += 10;
-    DisplaySetBar(2, cur_comms->file_pos);
   }
 
-  DisplayClose();
+  ProgressEnd();
 
   // writes all the lumps to the output wad
-  if (ret == GLBSP_E_OK)
+  if (ret == BUILD_OK)
   {
     ret = WriteWadFile(cur_info->output_file);
 
     PrintMsg("\n");
-    PrintMsg("Total serious warnings: %d\n", cur_comms->total_big_warn);
-    PrintMsg("Total minor warnings: %d\n", cur_comms->total_small_warn);
+    PrintMsg("Total serious warnings: %d\n", cur_state->total_big_warn);
+    PrintMsg("Total minor warnings: %d\n", cur_state->total_small_warn);
 
     ReportFailedLevels();
   }
@@ -613,8 +585,7 @@ glbsp_ret_e GlbspBuildNodes(const nodebuildinfo_t *info,
   TermDebug();
 
   cur_info  = NULL;
-  cur_comms = NULL;
-  cur_funcs = NULL;
+  cur_state = NULL;
 
   return ret;
 }

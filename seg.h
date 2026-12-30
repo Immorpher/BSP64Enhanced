@@ -18,8 +18,8 @@
 //
 //------------------------------------------------------------------------
 
-#ifndef __GLBSP_SEG_H__
-#define __GLBSP_SEG_H__
+#ifndef BSP64_SEG_H
+#define BSP64_SEG_H
 
 #include "structs.h"
 
@@ -110,4 +110,4 @@ void AddMinisegs(seg_t *part,
 void FreeQuickAllocCuts(void);
 
 
-#endif /* __GLBSP_SEG_H__ */
+#endif /* BSP64_SEG_H */

@@ -64,7 +64,6 @@
 
 #include "reject.h"
 #include "level.h"
-#include "false_surface.h"
 #include "node.h"
 #include "seg.h"
 #include "structs.h"
@@ -120,6 +119,11 @@ typedef struct
   pt_t *loPoint, *hiPoint;
 }
 trans_t;
+
+static inline int OtherPortalSector(const trans_t *portal, int sector)
+{
+  return portal->left_sec == sector ? portal->right_sec : portal->left_sec;
+}
 
 typedef struct { solid_t **lines; int loIndex, hiIndex; } lineset_t;
 typedef struct { int noPoints, lastPoint; const pt_t **point; } poly_t;
@@ -415,7 +419,15 @@ static int FindInterveningLines(ctx_t *c, lineset_t *set)
 
 // ----- line pair geometry -----------------------------------------------
 
-#define SWAPPT(a,b)  do { const pt_t *t_ = (a); (a) = (b); (b) = t_; } while (0)
+// Orient a local portal for projection without changing sector ownership.
+static inline void ReversePortalGeometry(trans_t *t)
+{
+  const pt_t *start = t->start;
+  t->start = t->end;
+  t->end = start;
+  t->DX = -t->DX;
+  t->DY = -t->DY;
+}
 
 // returns 0: lines can't be compared (collinear), -1: lines cross each
 // other (so they can obviously see each other), 1: ok
@@ -444,9 +456,7 @@ static int AdjustLinePair(trans_t *src, trans_t *tgt, int *bisects)
   // make sure tgt ends up on the left of src
   if (y1 <= 0 && y2 <= 0)
   {
-    SWAPPT(src->start, src->end);
-    src->DX = -src->DX;
-    src->DY = -src->DY;
+    ReversePortalGeometry(src);
     y1 = -y1;
     y2 = -y2;
   }
@@ -459,9 +469,7 @@ static int AdjustLinePair(trans_t *src, trans_t *tgt, int *bisects)
 
     if (x1 < x2)
     {
-      SWAPPT(tgt->start, tgt->end);
-      tgt->DX = -tgt->DX;
-      tgt->DY = -tgt->DY;
+      ReversePortalGeometry(tgt);
     }
     return 1;
   }
@@ -476,77 +484,31 @@ static int AdjustLinePair(trans_t *src, trans_t *tgt, int *bisects)
 
     if (y1 > y2)
     {
-      SWAPPT(tgt->start, tgt->end);
-      tgt->DX = -tgt->DX;
-      tgt->DY = -tgt->DY;
+      ReversePortalGeometry(tgt);
     }
   }
   else if (x1 <= 0 && x2 <= 0)
   {
-    SWAPPT(tgt->start, tgt->end);
-    tgt->DX = -tgt->DX;
-    tgt->DY = -tgt->DY;
+    ReversePortalGeometry(tgt);
   }
 
   return 1;
 }
 
+static inline void RangeOfFour(num_t a, num_t b, num_t c, num_t d,
+    num_t *lo, num_t *hi)
+{
+  num_t alo = a < b ? a : b, ahi = a < b ? b : a;
+  num_t clo = c < d ? c : d, chi = c < d ? d : c;
+  *lo = MIN(alo, clo);
+  *hi = MAX(ahi, chi);
+}
+
 static void GetBounds(const pt_t *ss, const pt_t *se, const pt_t *ts, const pt_t *te,
     num_t *loY, num_t *hiY, num_t *loX, num_t *hiX)
 {
-  if (ss->y < se->y)
-  {
-    if (ts->y < te->y)
-    {
-      *loY = (ss->y < ts->y) ? ss->y : ts->y;
-      *hiY = (se->y > te->y) ? se->y : te->y;
-    }
-    else
-    {
-      *loY = (ss->y < te->y) ? ss->y : te->y;
-      *hiY = (se->y > ts->y) ? se->y : ts->y;
-    }
-  }
-  else
-  {
-    if (ts->y < te->y)
-    {
-      *loY = (se->y < ts->y) ? se->y : ts->y;
-      *hiY = (ss->y > te->y) ? ss->y : te->y;
-    }
-    else
-    {
-      *loY = (se->y < te->y) ? se->y : te->y;
-      *hiY = (ss->y > ts->y) ? ss->y : ts->y;
-    }
-  }
-
-  if (ss->x < se->x)
-  {
-    if (ts->x < te->x)
-    {
-      *loX = (ss->x < ts->x) ? ss->x : ts->x;
-      *hiX = (se->x > te->x) ? se->x : te->x;
-    }
-    else
-    {
-      *loX = (ss->x < te->x) ? ss->x : te->x;
-      *hiX = (se->x > ts->x) ? se->x : ts->x;
-    }
-  }
-  else
-  {
-    if (ts->x < te->x)
-    {
-      *loX = (se->x < ts->x) ? se->x : ts->x;
-      *hiX = (ss->x > te->x) ? ss->x : te->x;
-    }
-    else
-    {
-      *loX = (se->x < te->x) ? se->x : te->x;
-      *hiX = (ss->x > ts->x) ? ss->x : ts->x;
-    }
-  }
+  RangeOfFour(ss->y, se->y, ts->y, te->y, loY, hiY);
+  RangeOfFour(ss->x, se->x, ts->x, te->x, loX, hiX);
 }
 
 #define IGN(c,l)  ((c)->ignore[(l)->id])
@@ -1351,9 +1313,7 @@ static int DivideRegion(ctx_t *c, trans_t *src, trans_t *tgt)
     newSrc.start = &cross;
     newSrc.end   = src->end;
 
-    SWAPPT(tgt->start, tgt->end);
-    tgt->DX = -tgt->DX;
-    tgt->DY = -tgt->DY;
+    ReversePortalGeometry(tgt);
 
     vis = CheckLOS(c, &newSrc, tgt, 0);
   }
@@ -1586,14 +1546,12 @@ static int *work_targets;         // stable, component-grouped target order
 static work_range_t *work_ranges; // NULL when all lines are in one component
 static int work_count;
 static int work_next;             // next index to hand out (atomic)
-static int work_tick_step;
 
 // Each worker takes the next source line and tests later lines from its
 // connected component, in descending target order.
 static void *Worker(void *arg)
 {
-  int id = (int) (size_t) arg;
-  int next_tick = work_tick_step;
+  (void)arg;
   ctx_t ctx;
 
   ThreadInit(&ctx);
@@ -1618,12 +1576,7 @@ static void *Worker(void *arg)
         MarkPairVisible(&transes[a], &transes[b]);
     }
 
-    // only the calling thread updates the progress display
-    if (id == 0 && ii >= next_tick)
-    {
-      DisplayTicker();
-      next_tick = ii + work_tick_step;
-    }
+
   }
 
   ThreadFree(&ctx);
@@ -1648,6 +1601,16 @@ static int ComparePts(const void *a, const void *b)
 }
 
 typedef struct { int sec; int count; unsigned long long metric; } sec_info_t;
+
+static void InitSectorOrder(sec_info_t *order, const int *counts)
+{
+  int i;
+  for (i = 0; i < rej_sectors; i++)
+  {
+    order[i].sec = i;
+    order[i].count = counts[i];
+  }
+}
 
 static int CompareSectors(const void *a, const void *b)
 {
@@ -1698,8 +1661,7 @@ static void GraphMetrics(sec_info_t *order, int **sec_lines,
       if (node->next < sec_lines_count[v])
       {
         int edge = sec_lines[v][node->next++];
-        int w = transes[edge].left_sec == v ?
-            transes[edge].right_sec : transes[edge].left_sec;
+        int w = OtherPortalSector(&transes[edge], v);
         if (edge == node->edge) continue;
 
         if (! g[w].index)
@@ -1890,11 +1852,6 @@ static void *GraphWorker(void *arg)
   return NULL;
 }
 
-static void RunGraphWorkers(graph_work_t *w)
-{
-  RunWorkers(GraphWorker, w, w->source_count, FALSE);
-}
-
 // Only use inferred occlusion for native maps without detected overlaps.
 // Also avoid a prepass when most portal pairs cannot benefit because of
 // tagged sectors. These are cost/safety checks, not gameplay changes.
@@ -1958,7 +1915,7 @@ static void PreTestChokepoints(const sec_info_t *order, int *line_map,
   work.count = *count;
   work.source_count = source_count;
   work.next = 0;
-  RunGraphWorkers(&work);
+  RunWorkers(GraphWorker, &work, work.source_count);
 
   for (i = 0; i < selected_count; i++)
     for (j = 0; j < rej_sectors; j++)
@@ -1976,7 +1933,7 @@ static void PreTestChokepoints(const sec_info_t *order, int *line_map,
     for (j = 0; j < sec_lines_count[sec]; j++)
     {
       const trans_t *t = &transes[sec_lines[sec][j]];
-      int v = t->left_sec == sec ? t->right_sec : t->left_sec;
+      int v = OtherPortalSector(t, sec);
       int head = 0, tail = 0;
       if (branch[v]) continue;
       branch[v] = ++groups;
@@ -1987,7 +1944,7 @@ static void PreTestChokepoints(const sec_info_t *order, int *line_map,
         for (k = 0; k < sec_lines_count[x]; k++)
         {
           const trans_t *edge = &transes[sec_lines[x][k]];
-          int y = edge->left_sec == x ? edge->right_sec : edge->left_sec;
+          int y = OtherPortalSector(edge, x);
           if (branch[y]) continue;
           branch[y] = groups;
           queue[tail++] = y;
@@ -2054,8 +2011,6 @@ static void BuildTable(void)
   unsigned char *in_map;
   int **sec_lines;
   int *sec_fill;
-
-  int max_sector_lines;
 
   // ---- unique end points (shared vertices must compare by pointer)
 
@@ -2156,7 +2111,6 @@ static void BuildTable(void)
     TABLE(i, i) = VIS_VISIBLE;
 
   parent = calloc(rej_sectors + 1, sizeof(int));
-  for (i = 0; i < rej_sectors; i++) parent[i] = i;
 
   sec_lines_count = calloc(rej_sectors + 1, sizeof(int));
   sec_fill        = calloc(rej_sectors + 1, sizeof(int));
@@ -2164,12 +2118,11 @@ static void BuildTable(void)
   if (! parent || ! sec_lines_count || ! sec_fill || ! sec_lines)
     FatalError("Out of memory (reject)");
 
+  for (i = 0; i < rej_sectors; i++) parent[i] = i;
+
   for (i = 0; i < num_trans; i++)
   {
-    int a = UtilComponentRoot(parent, transes[i].left_sec);
-    int b = UtilComponentRoot(parent, transes[i].right_sec);
-
-    if (a != b) parent[a] = b;
+    UtilConnectComponentsToSecond(parent, transes[i].left_sec, transes[i].right_sec);
 
     sec_lines_count[transes[i].left_sec]++;
     sec_lines_count[transes[i].right_sec]++;
@@ -2204,17 +2157,13 @@ static void BuildTable(void)
 
   if (num_trans > 1 && num_solid >= 0)
   {
-    int progress_step;
-
     // ---- lines per sector, then order the lines
     //      (sectors with most lines first; only a speed hint)
 
-    max_sector_lines = 0;
     for (i = 0; i < rej_sectors; i++)
     {
       sec_lines[i] = calloc(sec_lines_count[i] + 1, sizeof(int));
       if (! sec_lines[i]) FatalError("Out of memory (reject)");
-      if (sec_lines_count[i] > max_sector_lines) max_sector_lines = sec_lines_count[i];
     }
 
     for (i = 0; i < num_trans; i++)
@@ -2228,11 +2177,7 @@ static void BuildTable(void)
     line_map = calloc(num_trans + 1, sizeof(int));
     if (! order || ! in_map || ! line_map) FatalError("Out of memory (reject)");
 
-    for (i = 0; i < rej_sectors; i++)
-    {
-      order[i].sec = i;
-      order[i].count = sec_lines_count[i];
-    }
+    InitSectorOrder(order, sec_lines_count);
 
     qsort(order, rej_sectors, sizeof(sec_info_t), CompareSectors);
     line_map_size = MakeLineOrder(order, sec_lines, sec_lines_count, in_map, line_map);
@@ -2240,11 +2185,7 @@ static void BuildTable(void)
     if (GraphPrepassAllowed())
     {
       // GraphMetrics indexes by original sector ID.
-      for (i = 0; i < rej_sectors; i++)
-      {
-        order[i].sec = i;
-        order[i].count = sec_lines_count[i];
-      }
+      InitSectorOrder(order, sec_lines_count);
       GraphMetrics(order, sec_lines, sec_lines_count, comp);
       qsort(order, rej_sectors, sizeof(sec_info_t), CompareGraphSectors);
     }
@@ -2257,8 +2198,6 @@ static void BuildTable(void)
     PreTestChokepoints(order, line_map, &line_map_size, sec_lines, sec_lines_count, comp);
     free(order);
 
-    progress_step = line_map_size / 50 + 1;
-
     // ---- the hard part: test only pairs within the same component
     PrepareWorkTargets(comp, line_map, line_map_size);
 
@@ -2266,12 +2205,8 @@ static void BuildTable(void)
       work_next = 0;
       work_count = line_map_size;
       work_lines = line_map;
-      work_tick_step = progress_step;
-
-      RunWorkers(Worker, NULL, line_map_size, TRUE);
+      RunWorkers(Worker, NULL, line_map_size);
     }
-
-    for (i = 0; i < rej_sectors; i++) free(sec_lines[i]);
 
     if (work_targets != line_map) free(work_targets);
     free(work_ranges);
@@ -2286,10 +2221,8 @@ static void BuildTable(void)
     free(cell_items);
     cell_start = cell_items = NULL;
   }
-  else
-  {
-    for (i = 0; i < rej_sectors; i++) free(sec_lines[i]);
-  }
+
+  for (i = 0; i < rej_sectors; i++) free(sec_lines[i]);
 
   free(comp);
   free(parent);
@@ -2317,7 +2250,6 @@ static void RebuildReject(size_t reject_size)
   lump_t *lump;
   int view, target;
 
-  DisplayTicker();
 
   rej_sectors = num_sectors;
 
@@ -2346,13 +2278,10 @@ static void RebuildReject(size_t reject_size)
   for (view = 0; view < rej_sectors; view++)
   for (target = 0; target < rej_sectors; target++)
   {
-    size_t p;
-
     if (view == target) continue;
     if (TABLE(view, target) == VIS_VISIBLE) continue;
 
-    p = (size_t) view * rej_sectors + target;
-    matrix[p >> 3] |= (1 << (p & 7));
+    D64SetRejectBit(matrix, D64RejectBitIndex(rej_sectors, view, target));
   }
 
   lump = CreateLevelLump("REJECT");
@@ -2395,12 +2324,7 @@ void PutReject(void)
       // Leave all other bits (including unused padding bits) untouched.
       for (a = 0; a < num_sectors; a++) if (EnhancedBlind(a))
         for (b = 0; b < num_sectors; b++) if (a != b)
-        {
-          size_t x = (size_t)a * num_sectors + b;
-          size_t y = (size_t)b * num_sectors + a;
-          matrix[x >> 3] |= 1 << (x & 7);
-          matrix[y >> 3] |= 1 << (y & 7);
-        }
+          D64SetRejectPair(matrix, num_sectors, a, b);
 
       return;
     }

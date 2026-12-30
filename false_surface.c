@@ -102,16 +102,15 @@ static void compile(FS *ctx,lump_t *meta) {
     {size_t reject_bytes=D64RejectBytes(ctx->sec.n);int a,b;
      ctx->reject=FSAlloc(ctx,reject_bytes);
      for(a=0;a<ctx->oldsecs;a++)for(b=0;b<ctx->oldsecs;b++){
-         size_t old=(size_t)a*ctx->oldsecs+b,now=(size_t)a*ctx->sec.n+b;
-         if(old/8<(size_t)oldreject&&(reject[old/8]&(1<<(old%8))))ctx->reject[now/8]|=1<<(now%8);
+         size_t old=D64RejectBitIndex(ctx->oldsecs,a,b);
+         if(old/8<(size_t)oldreject&&D64RejectBitSet(reject,old))
+             D64SetRejectBit(ctx->reject,D64RejectBitIndex(ctx->sec.n,a,b));
      }
      /* Include the explicitly blind original sectors and their generated
         render clones. The native special 999 remains independently valid. */
      for(a=0;a<ctx->sec.n;a++)if(EnhancedBlind(ctx->sector_source[a]))
-         for(b=0;b<ctx->sec.n;b++)if(a!=b){
-             size_t x=(size_t)a*ctx->sec.n+b,y=(size_t)b*ctx->sec.n+a;
-             ctx->reject[x/8]|=1<<(x%8);ctx->reject[y/8]|=1<<(y%8);
-         }
+         for(b=0;b<ctx->sec.n;b++)if(a!=b)
+             D64SetRejectPair(ctx->reject,ctx->sec.n,a,b);
      AppendLevelLump(CreateLevelLump("REJECT"),ctx->reject,reject_bytes);}
     put("VERTEXES",&ctx->vert);put("LINEDEFS",&ctx->line);put("SIDEDEFS",&ctx->side);put("SECTORS",&ctx->sec);
     put("SEGS",&ctx->seg);put("SSECTORS",&ctx->ss);put("LEAFS",&ctx->leaf);put("NODES",&ctx->node);
@@ -130,19 +129,19 @@ static void compile(FS *ctx,lump_t *meta) {
     PrintMsg("ENHANCED: baked %d plane groups, %d volume relationships, %d subsectors, %d segs, %d render sectors\n",
              ctx->ng,ctx->nvolumes,ctx->ss.n,ctx->seg.n,ctx->sec.n-ctx->oldsecs);
 }
-glbsp_ret_e FalseSurfaceBuild(void) {
+build_result_t FalseSurfaceBuild(void) {
     lump_t *meta=FindLevelLump("ENHANCED");int bad;
     FS *ctx;
-    if(!meta)return GLBSP_E_OK;
+    if(!meta)return BUILD_OK;
     { uint16_t endian=1;
       if(*(unsigned char *)&endian!=1||sizeof(raw_vertex_t)!=8||sizeof(raw_sidedef_t)!=12||
          sizeof(raw_sector_t)!=24||sizeof(raw_linedef_t)!=16||sizeof(raw_seg_t)!=12||
          sizeof(raw_subsec_t)!=4||sizeof(raw_node_t)!=28){
-          SetErrorMsg("ENHANCED: unsupported host byte order or packed record layout");return GLBSP_E_BadArgs;
+          SetErrorMsg("ENHANCED: unsupported host byte order or packed record layout");return BUILD_BAD_ARGS;
       }
     }
     ctx=calloc(1,sizeof(*ctx));
-    if(!ctx){SetErrorMsg("ENHANCED: out of memory");return GLBSP_E_BadArgs;}
+    if(!ctx){SetErrorMsg("ENHANCED: out of memory");return BUILD_BAD_ARGS;}
     bad=setjmp(ctx->fail);
     if(!bad)compile(ctx,meta);
     free(ctx->vert.p);free(ctx->line.p);free(ctx->side.p);free(ctx->sec.p);free(ctx->seg.p);free(ctx->ss.p);
@@ -160,5 +159,5 @@ glbsp_ret_e FalseSurfaceBuild(void) {
     free(ctx->groups);free(ctx->refs);free(ctx->parent);
     free(ctx->source_to_line);free(ctx->wallhead);free(ctx->wallrefs.p);
     free(ctx->bandhead);free(ctx->bandnext);free(ctx->volumes);free(ctx->volume_edge);free(ctx->mixed_band);free(ctx);
-    return bad?GLBSP_E_BadArgs:GLBSP_E_OK;
+    return bad?BUILD_BAD_ARGS:BUILD_OK;
 }

@@ -18,8 +18,8 @@
 //
 //------------------------------------------------------------------------
 
-#ifndef __GLBSP_UTIL_H__
-#define __GLBSP_UTIL_H__
+#ifndef BSP64_UTIL_H
+#define BSP64_UTIL_H
 
 /* ----- useful macros ---------------------------- */
 
@@ -48,6 +48,14 @@ static inline int UtilComponentRoot(int *parent, int i)
     i = parent[i];
   }
   return i;
+}
+
+// Join components while retaining the second component's representative.
+static inline void UtilConnectComponentsToSecond(int *parent, int a, int b)
+{
+  a = UtilComponentRoot(parent, a);
+  b = UtilComponentRoot(parent, b);
+  if (a != b) parent[a] = b;
 }
 
 // Join components using a stable, lowest-index representative.
@@ -83,18 +91,11 @@ void *UtilRealloc(void *old, int size);
 char *UtilStrDup(const char *str);
 char *UtilStrNDup(const char *str, int size);
 
-// format the string and return the allocated memory.
-// The memory must be freed with UtilFree.
-char *UtilFormat(const char *str, ...) GCCATTR((format (printf, 1, 2)));
-
 // free some memory or a string.
 void UtilFree(void *data);
 
 // compare two strings case insensitively.
 int UtilStrCaseCmp(const char *A, const char *B);
-
-// return an allocated string for the current data and time,
-// or NULL if an error occurred.
 
 // round a positive value up to the nearest power of two.
 int UtilRoundPOW2(int x);
@@ -114,8 +115,4 @@ angle_g UtilComputeAngle(float_g dx, float_g dy);
     (((x) * (part)->pdy - (y) * (part)->pdx + (part)->p_perp)  \
      / (part)->p_length)
 
-// check if the file exists.
-
-// checksum functions
-
-#endif /* __GLBSP_UTIL_H__ */
+#endif /* BSP64_UTIL_H */

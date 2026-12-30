@@ -318,9 +318,9 @@ void FalseSurfaceClearRecovery(void) {
     free(donor_only_sector);donor_only_sector=NULL;
     metadata_sectors=metadata_lines=0;
 }
-static glbsp_ret_e rec_error(const char *why) {
+static build_result_t rec_error(const char *why) {
     SetErrorMsg("ENHANCED recovery (%s): %s",GetLevelName(),why);
-    return GLBSP_E_BadArgs;
+    return BUILD_BAD_ARGS;
 }
 /* A different spelling, symlink or hard link can still name the input. */
 static int recovery_same_file(void) {
@@ -349,7 +349,7 @@ static int recovery_same_file(void) {
     }
 #endif
 }
-static glbsp_ret_e capture_recovery(void) {
+static build_result_t capture_recovery(void) {
     int i;
     FalseSurfaceClearRecovery();
     for(i=0;i<REC_COUNT;i++){
@@ -364,7 +364,7 @@ static glbsp_ret_e capture_recovery(void) {
         }
     }
     recovery_captured=1;
-    return GLBSP_E_OK;
+    return BUILD_OK;
 }
 /* A closed all-self-referencing authoring outline otherwise gives the
  * ordinary BSP degenerate, one-vertex leaves facing the void. Preserve
@@ -373,7 +373,7 @@ static glbsp_ret_e capture_recovery(void) {
  * isolated simple cycles whose owner is a referenced donor, not a
  * receptor. Wall donation still reads original[] (front/back unchanged).
  * This runs once after capture, before the normal BSP trials. */
-static glbsp_ret_e normalize_control_outlines(lump_t *meta) {
+static build_result_t normalize_control_outlines(lump_t *meta) {
     lump_t *ll=FindLevelLump("LINEDEFS"), *sl=FindLevelLump("SIDEDEFS");
     lump_t *vl=FindLevelLump("VERTEXES"), *sc=FindLevelLump("SECTORS");
     raw_linedef_t *lines;
@@ -382,14 +382,14 @@ static glbsp_ret_e normalize_control_outlines(lump_t *meta) {
     int nl,ns,nv,nsec,i,j,changed=0;
     int *mark=NULL,*head=NULL,*count=NULL,*degree=NULL,*a=NULL,*b=NULL;
     char *copy=NULL,*line,*next;
-    glbsp_ret_e result=GLBSP_E_OK;
+    build_result_t result=BUILD_OK;
     if(!ll||!sl||!vl||!sc||ll->length<0||sl->length<0||vl->length<0||sc->length<0||
         ll->length%sizeof(raw_linedef_t)||sl->length%sizeof(raw_sidedef_t)||
         vl->length%sizeof(raw_vertex_t)||sc->length%sizeof(raw_sector_t)||
-        meta->length<=0||!meta->data)return GLBSP_E_OK;
+        meta->length<=0||!meta->data)return BUILD_OK;
     nl=ll->length/sizeof(raw_linedef_t);ns=sl->length/sizeof(raw_sidedef_t);
     nv=vl->length/sizeof(raw_vertex_t);nsec=sc->length/sizeof(raw_sector_t);
-    if(nl>65535||ns>65535||nv>65535||nsec>D64_SIGNED_RECORD_LIMIT)return GLBSP_E_OK;
+    if(nl>65535||ns>65535||nv>65535||nsec>D64_SIGNED_RECORD_LIMIT)return BUILD_OK;
     lines=(raw_linedef_t*)ll->data;sides=(const raw_sidedef_t*)sl->data;verts=(const raw_vertex_t*)vl->data;
     mark=calloc(nsec+1,sizeof(int));head=calloc(nsec+1,sizeof(int));
     count=calloc(nsec+1,sizeof(int));degree=calloc(nv+1,sizeof(int));
@@ -492,7 +492,7 @@ static int set_metadata_flag(int n,char **w,unsigned char *flags,int limit,int b
     flags[a]|=bit;
     return 1;
 }
-static glbsp_ret_e read_metadata_options(lump_t *meta) {
+static build_result_t read_metadata_options(lump_t *meta) {
     lump_t *sl=FindLevelLump("SECTORS"),*ll=FindLevelLump("LINEDEFS"),*tl=FindLevelLump("THINGS");
     char *copy=NULL,*line,*next;
     unsigned char *seen_sec=NULL,*seen_line=NULL,*seen_thing=NULL;
@@ -550,12 +550,12 @@ static glbsp_ret_e read_metadata_options(lump_t *meta) {
     error=NULL;
 done:
     free(copy);free(seen_sec);free(seen_line);free(seen_thing);
-    return error?rec_error(error):GLBSP_E_OK;
+    return error?rec_error(error):BUILD_OK;
 }
 
 /* Verify the complete envelope AND current baked geometry before restoring.
  * Refuse stale compiled geometry rather than silently discarding edits. */
-static glbsp_ret_e restore_recovery(lump_t *meta) {
+static build_result_t restore_recovery(lump_t *meta) {
     const unsigned char *p=meta->data,*body,*author,*snap[REC_COUNT];
     uint32_t total,author_len,anchors,counts[4],lens[REC_COUNT],final_lens[CHECK_COUNT];
     size_t pos; int i;
@@ -574,7 +574,7 @@ static glbsp_ret_e restore_recovery(lump_t *meta) {
                 (l->length&&!l->data)||crc!=rec_crc(l->data,l->length)))){
             SetErrorMsg("ENHANCED recovery (%s): baked %s was modified; refusing to discard edits",
                         GetLevelName(),recovery_names[i]);
-            return GLBSP_E_BadArgs;
+            return BUILD_BAD_ARGS;
         }
     }
     for(i=0;i<REC_COUNT;i++,pos+=4)lens[i]=rec_read(p+pos);
@@ -613,7 +613,7 @@ static glbsp_ret_e restore_recovery(lump_t *meta) {
         free(copy);
     }
     PrintMsg("ENHANCED: restored original authoring geometry for %s\n",GetLevelName());
-    return GLBSP_E_OK;
+    return BUILD_OK;
 }
 void FSWriteRecovery(FS *ctx,lump_t *meta,const uint32_t counts[4]) {
     int i,n=0; size_t size=REC_FIXED,pos; unsigned char *p;
@@ -649,26 +649,26 @@ void FSWriteRecovery(FS *ctx,lump_t *meta,const uint32_t counts[4]) {
     free(p);
 }
 
-glbsp_ret_e FalseSurfaceCheck(void) {
+build_result_t FalseSurfaceCheck(void) {
     lump_t *l=FindLevelLump("ENHANCED");
     if(FindLevelLump("FSURFACE"))
         return rec_error("obsolete FSURFACE authoring format; use ENHANCED FS2");
-    if(!l)return GLBSP_E_OK;
+    if(!l)return BUILD_OK;
     /* A distinct destination protects the input even if a later map fails. */
     if(recovery_same_file())return rec_error("use -o with a separate output WAD");
     if(l->length>=5&&!memcmp(l->data,"BAKED",5)){
-        glbsp_ret_e ret;
+        build_result_t ret;
         if(l->length<8||memcmp(l->data,REC_PREFIX,8))
             return rec_error("legacy or unsupported baked format; use the original editable WAD");
         ret=restore_recovery(l);
-        if(ret!=GLBSP_E_OK)return ret;
+        if(ret!=BUILD_OK)return ret;
     }
-    if(cur_info->unbake)return GLBSP_E_OK;
+    if(cur_info->unbake)return BUILD_OK;
     {
-        glbsp_ret_e ret=capture_recovery();
-        if(ret!=GLBSP_E_OK)return ret;
+        build_result_t ret=capture_recovery();
+        if(ret!=BUILD_OK)return ret;
         ret=read_metadata_options(l);
-        if(ret!=GLBSP_E_OK)return ret;
+        if(ret!=BUILD_OK)return ret;
         return normalize_control_outlines(l);
     }
 }

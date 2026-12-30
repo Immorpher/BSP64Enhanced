@@ -65,7 +65,7 @@
 // best trade-off for *lump size* is to hate splits much more.  Which
 // weights win depends on the map, so BuildLevel() builds the tree with a
 // handful of presets and keeps whichever gives the smallest lumps
-// (see glbsp.c).  Preset 0 is the classic glBSP cost.
+// (see builder.c).  Preset 0 is the classic glBSP cost.
 // ---------------------------------------------------------------------
 
 typedef struct cost_preset_s
@@ -1009,8 +1009,7 @@ static int LineSeenBefore(const seg_t *part)
   }
 }
 
-/* returns FALSE if cancelled */
-static int PickNodeWorker(superblock_t *part_list, 
+static void PickNodeWorker(superblock_t *part_list,
     superblock_t *seg_list, seg_t ** best, int *best_cost,
     int *progress, int prog_step)
 {
@@ -1022,9 +1021,6 @@ static int PickNodeWorker(superblock_t *part_list,
   /* use each Seg as partition */
   for (part=part_list->segs; part; part = part->next)
   {
-    if (cur_comms->cancelled)
-      return FALSE;
-
 #   if DEBUG_PICKNODE
     PrintDebug("PickNode:   %sSEG %p  sector=%d  (%1.1f,%1.1f) -> (%1.1f,%1.1f)\n",
       part->linedef ? "" : "MINI", part, 
@@ -1037,9 +1033,8 @@ static int PickNodeWorker(superblock_t *part_list,
 
     if ((*progress % prog_step) == 0)
     {
-      cur_comms->build_pos++;
-      DisplaySetBar(1, cur_comms->build_pos);
-      DisplaySetBar(2, cur_comms->file_pos + cur_comms->build_pos / 100);
+      cur_state->build_pos++;
+      ProgressSet(cur_state->build_pos);
     }
 
     /* ignore minisegs as partition candidates */
@@ -1063,7 +1058,6 @@ static int PickNodeWorker(superblock_t *part_list,
     (*best) = part;
   }
 
-  DisplayTicker();
 
   /* recursively handle sub-blocks */
 
@@ -1074,7 +1068,6 @@ static int PickNodeWorker(superblock_t *part_list,
         progress, prog_step);
   }
 
-  return TRUE;
 }
 
 //
@@ -1108,22 +1101,17 @@ seg_t *PickNode(superblock_t *seg_list, int depth, const bbox_t *bbox)
 
     if (total / prog_step < build_step)
     {
-      cur_comms->build_pos += build_step - total / prog_step;
+      cur_state->build_pos += build_step - total / prog_step;
       build_step = total / prog_step;
 
-      DisplaySetBar(1, cur_comms->build_pos);
-      DisplaySetBar(2, cur_comms->file_pos + cur_comms->build_pos / 100);
+      ProgressSet(cur_state->build_pos);
     }
   }
 
   frag_root = NULL;
-  DisplayTicker();
 
-  /* -AJA- another (optional) optimisation, when building just the GL
-   *       nodes.  We assume that the original nodes are reasonably
-   *       good choices, and re-use them as much as possible, saving
-   *       *heaps* of time on really large levels.
-   */
+  // For large lists, fast mode tries a cheap axial partition near
+  // the middle before evaluating all candidate lines.
   if (cur_info->fast && seg_list->real_num >= SEG_FAST_THRESHHOLD)
   {
 
@@ -1137,9 +1125,8 @@ seg_t *PickNode(superblock_t *seg_list, int depth, const bbox_t *bbox)
     if (best)
     {
       /* update progress */
-      cur_comms->build_pos += build_step;
-      DisplaySetBar(1, cur_comms->build_pos);
-      DisplaySetBar(2, cur_comms->file_pos + cur_comms->build_pos / 100);
+      cur_state->build_pos += build_step;
+      ProgressSet(cur_state->build_pos);
 
 #     if DEBUG_PICKNODE
       PrintDebug("PickNode: Using Fast node (%1.1f,%1.1f) -> (%1.1f,%1.1f)\n",
@@ -1153,12 +1140,7 @@ seg_t *PickNode(superblock_t *seg_list, int depth, const bbox_t *bbox)
 
   LineTableReset(seg_list->real_num);
 
-  if (FALSE == PickNodeWorker(seg_list, seg_list, &best, &best_cost, 
-      &progress, prog_step))
-  {
-    /* hack here : BuildNodes will detect the cancellation */
-    return NULL;
-  }
+  PickNodeWorker(seg_list, seg_list, &best, &best_cost, &progress, prog_step);
 
 # if DEBUG_PICKNODE
   if (! best)
@@ -1399,7 +1381,6 @@ static void MakeHelperLine(seg_t *seg, seg_t *buddy)
   sector_t *sec = seg->sector;
 
   right->sector = left->sector = sec;
-  sec->ref_count += 2;
   right->index = num_sidedefs - 2;
   left->index = num_sidedefs - 1;
   right->ref_count = left->ref_count = 1;

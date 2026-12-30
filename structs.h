@@ -18,8 +18,8 @@
 //
 //------------------------------------------------------------------------
 
-#ifndef __GLBSP_STRUCTS_H__
-#define __GLBSP_STRUCTS_H__
+#ifndef BSP64_STRUCTS_H
+#define BSP64_STRUCTS_H
 
 #include "system.h"
 #include <stddef.h>
@@ -64,6 +64,28 @@ static inline int D64TextureVisible(int texture)
 static inline size_t D64RejectBytes(size_t sectors)
 {
   return (sectors * sectors + 7) / 8;
+}
+
+// REJECT is row-major, least-significant bit first within each byte.
+static inline size_t D64RejectBitIndex(size_t sectors, int view, int target)
+{
+  return (size_t)view * sectors + target;
+}
+
+static inline int D64RejectBitSet(const unsigned char *matrix, size_t bit)
+{
+  return (matrix[bit >> 3] & (1 << (bit & 7))) != 0;
+}
+
+static inline void D64SetRejectBit(unsigned char *matrix, size_t bit)
+{
+  matrix[bit >> 3] |= 1 << (bit & 7);
+}
+
+static inline void D64SetRejectPair(unsigned char *matrix, size_t sectors, int a, int b)
+{
+  D64SetRejectBit(matrix, D64RejectBitIndex(sectors, a, b));
+  D64SetRejectBit(matrix, D64RejectBitIndex(sectors, b, a));
 }
 
 /* ------ Sector flags and legacy builder specials -------- */
@@ -279,4 +301,4 @@ typedef char raw_bbox_size_must_be_8[(sizeof(raw_bbox_t) == 8) ? 1 : -1];
 typedef char raw_node_size_must_be_28[(sizeof(raw_node_t) == 28) ? 1 : -1];
 typedef char raw_subsec_size_must_be_4[(sizeof(raw_subsec_t) == 4) ? 1 : -1];
 
-#endif /* __GLBSP_STRUCTS_H__ */
+#endif /* BSP64_STRUCTS_H */

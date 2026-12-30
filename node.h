@@ -18,8 +18,8 @@
 //
 //------------------------------------------------------------------------
 
-#ifndef __GLBSP_NODE_H__
-#define __GLBSP_NODE_H__
+#ifndef BSP64_NODE_H
+#define BSP64_NODE_H
 
 #include "structs.h"
 
@@ -50,11 +50,11 @@ void FreeSuper(superblock_t *block);
 // (and '*N' is set to NULL).  Otherwise the seg list is divided into
 // two halves, a node is created by calling this routine recursively,
 // and '*N' is the new node (and '*S' is set to NULL).  Normally
-// returns GLBSP_E_OK, or GLBSP_E_Cancelled if user stopped it.
+// Returns BUILD_OK on success, or an error code.
 //
 void N64FixLeafOrigins(void);
 
-glbsp_ret_e BuildNodes(superblock_t *seg_list,
+build_result_t BuildNodes(superblock_t *seg_list,
     node_t ** N, subsec_t ** S, int depth, const bbox_t *bbox);
 
 // compute the height of the bsp tree, starting at 'node'.
@@ -79,7 +79,7 @@ void FreeQuickAllocSupers(void);
 
 
 // merge redundant pieces of segs and collinear minisegs inside each
-// subsector (created only because of partner splitting for GL nodes),
+// subsector (created only because a partner SEG was split),
 // then flag the vertices which are still referenced.  This must run
 // after ClockwiseBspTree() and before the lumps are saved.
 void CompactBspTree(node_t *root);
@@ -89,4 +89,4 @@ long ComputeTreeScore(void);
 
 extern int compact_stat_segs, compact_stat_minis;
 
-#endif /* __GLBSP_NODE_H__ */
+#endif /* BSP64_NODE_H */

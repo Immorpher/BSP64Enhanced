@@ -18,10 +18,11 @@
 //
 //------------------------------------------------------------------------
 
-#ifndef __GLBSP_SYSTEM_H__
-#define __GLBSP_SYSTEM_H__
+#ifndef BSP64_SYSTEM_H
+#define BSP64_SYSTEM_H
 
-#include "glbsp.h"
+#include "builder.h"
+#include "display.h"
 
 
 // use this for inlining.  Usually defined in the makefile.
@@ -35,19 +36,18 @@
 
 // internal storage of node building parameters
 
-extern const nodebuildinfo_t *cur_info;
-extern const nodebuildfuncs_t *cur_funcs;
-extern volatile nodebuildcomms_t *cur_comms;
+extern const build_options_t *cur_info;
+extern build_state_t *cur_state;
 
 
 /* ----- function prototypes ---------------------------- */
 
-// Launch bounded workers for a shared queue, optionally passing worker IDs.
-void RunWorkers(void *(*worker)(void *), void *arg, int jobs, boolean_g indexed);
+// Launch bounded workers for a shared queue.
+void RunWorkers(void *(*worker)(void *), void *arg, int jobs);
 
 // fatal error messages (these don't return)
-void FatalError(const char *str, ...) GCCATTR((format (printf, 1, 2)));
-void InternalError(const char *str, ...) GCCATTR((format (printf, 1, 2)));
+void FatalError(const char *str, ...) GCCATTR((format (printf, 1, 2), noreturn));
+void InternalError(const char *str, ...) GCCATTR((format (printf, 1, 2), noreturn));
 
 // display normal messages & warnings to the screen
 // non-zero while trial builds run: suppresses messages and warnings
@@ -71,15 +71,4 @@ void InitDebug(void);
 void TermDebug(void);
 void PrintDebug(const char *str, ...) GCCATTR((format (printf, 1, 2)));
 
-// macros for the display stuff
-#define DisplayOpen        (* cur_funcs->display_open)
-#define DisplaySetTitle    (* cur_funcs->display_setTitle)
-#define DisplaySetBar      (* cur_funcs->display_setBar)
-#define DisplaySetBarLimit (* cur_funcs->display_setBarLimit)
-#define DisplaySetBarText  (* cur_funcs->display_setBarText)
-#define DisplayClose       (* cur_funcs->display_close)
-
-#define DisplayTicker      (* cur_funcs->ticker)
-
-
-#endif /* __GLBSP_SYSTEM_H__ */
+#endif /* BSP64_SYSTEM_H */

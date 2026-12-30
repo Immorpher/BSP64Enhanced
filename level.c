@@ -73,8 +73,6 @@ static LEVELARRAY(subsec_t,  subsecs,    num_subsecs)
 static LEVELARRAY(node_t,    nodes,      num_nodes)
 static LEVELARRAY(wall_tip_t,wall_tips,  num_wall_tips)
 
-int num_normal_vert = 0;
-int num_gl_vert = 0;
 int num_complete_seg = 0;
 
 
@@ -194,28 +192,39 @@ subsec_t *LookupSubsec(int index)
 /* ----- reading routines ------------------------------ */
 
 
+static const void *ReadLevelRecords(const char *name,const char *description,
+    size_t record_size,int *count,int optional,const char *caller)
+{
+  lump_t *lump = FindLevelLump(name);
+  *count = lump ? (int)(lump->length / record_size) : -1;
+
+  if (!lump || *count == 0)
+  {
+    if (optional)
+    {
+      PrintWarn("Couldn't find any %s!\n", description);
+      return NULL;
+    }
+    FatalError("Couldn't find any %s", description);
+  }
+
+
+# if DEBUG_LOAD
+  PrintDebug("%s: num = %d\n", caller, *count);
+# else
+  (void)caller;
+# endif
+  return lump->data;
+}
+
 //
 // GetVertices
 //
 static void GetVertices(void)
 {
-  int i, count=-1;
-  raw_vertex_t *raw;
-  lump_t *lump = FindLevelLump("VERTEXES");
-
-  if (lump)
-    count = lump->length / sizeof(raw_vertex_t);
-
-  DisplayTicker();
-
-# if DEBUG_LOAD
-  PrintDebug("GetVertices: num = %d\n", count);
-# endif
-
-  if (!lump || count == 0)
-    FatalError("Couldn't find any Vertices");
-
-  raw = (raw_vertex_t *) lump->data;
+  int i, count;
+  const raw_vertex_t *raw = ReadLevelRecords("VERTEXES","Vertices",
+      sizeof(raw_vertex_t),&count,FALSE,__func__);
 
   for (i=0; i < count; i++, raw++)
   {
@@ -227,8 +236,6 @@ static void GetVertices(void)
     vert->index = i;
   }
 
-  num_normal_vert = num_vertices;
-  num_gl_vert = 0;
   num_complete_seg = 0;
 }
 
@@ -237,23 +244,9 @@ static void GetVertices(void)
 //
 static void GetSectors(void)
 {
-  int i, count=-1;
-  raw_sector_t *raw;
-  lump_t *lump = FindLevelLump("SECTORS");
-
-  if (lump)
-    count = lump->length / sizeof(raw_sector_t);
-
-  if (!lump || count == 0)
-    FatalError("Couldn't find any Sectors");
-
-  DisplayTicker();
-
-# if DEBUG_LOAD
-  PrintDebug("GetSectors: num = %d\n", count);
-# endif
-
-  raw = (raw_sector_t *) lump->data;
+  int i, count;
+  const raw_sector_t *raw = ReadLevelRecords("SECTORS","Sectors",
+      sizeof(raw_sector_t),&count,FALSE,__func__);
 
   for (i=0; i < count; i++, raw++)
   {
@@ -287,28 +280,12 @@ static void GetSectors(void)
 //
 static void GetThings(void)
 {
-  int i, count=-1;
-  raw_thing_t *raw;
-  lump_t *lump = FindLevelLump("THINGS");
+  int i, count;
+  const raw_thing_t *raw = ReadLevelRecords("THINGS","Things",
+      sizeof(raw_thing_t),&count,TRUE,__func__);
 
-  if (lump)
-    count = lump->length / sizeof(raw_thing_t);
-
-  if (!lump || count == 0)
-  {
-    // Note: no error if no things exist, even though technically a map
-    // will be unplayable without the player starts.
-    PrintWarn("Couldn't find any Things!\n");
-    return;
-  }
-
-  DisplayTicker();
-
-# if DEBUG_LOAD
-  PrintDebug("GetThings: num = %d\n", count);
-# endif
-
-  raw = (raw_thing_t *) lump->data;
+  // A missing THINGS lump warns but does not prevent node building.
+  if (!raw) return;
 
   for (i=0; i < count; i++, raw++)
   {
@@ -324,23 +301,9 @@ static void GetThings(void)
 //
 static void GetSidedefs(void)
 {
-  int i, count=-1;
-  raw_sidedef_t *raw;
-  lump_t *lump = FindLevelLump("SIDEDEFS");
-
-  if (lump)
-    count = lump->length / sizeof(raw_sidedef_t);
-
-  if (!lump || count == 0)
-    FatalError("Couldn't find any Sidedefs");
-
-  DisplayTicker();
-
-# if DEBUG_LOAD
-  PrintDebug("GetSidedefs: num = %d\n", count);
-# endif
-
-  raw = (raw_sidedef_t *) lump->data;
+  int i, count;
+  const raw_sidedef_t *raw = ReadLevelRecords("SIDEDEFS","Sidedefs",
+      sizeof(raw_sidedef_t),&count,FALSE,__func__);
 
   for (i=0; i < count; i++, raw++)
   {
@@ -348,9 +311,6 @@ static void GetSidedefs(void)
 
     side->sector = (UINT16(raw->sector) == D64_NO_INDEX) ? NULL :
         LookupSector(UINT16(raw->sector));
-
-    if (side->sector)
-      side->sector->ref_count++;
 
     side->x_offset = SINT16(raw->x_offset);
     side->y_offset = SINT16(raw->y_offset);
@@ -421,23 +381,9 @@ static sidedef_t *ReadLineSidedef(uint16_g num, const linedef_t *line)
 //
 static void GetLinedefs(void)
 {
-  int i, count=-1;
-  raw_linedef_t *raw;
-  lump_t *lump = FindLevelLump("LINEDEFS");
-
-  if (lump)
-    count = lump->length / sizeof(raw_linedef_t);
-
-  if (!lump || count == 0)
-    FatalError("Couldn't find any Linedefs");
-
-  DisplayTicker();
-
-# if DEBUG_LOAD
-  PrintDebug("GetLinedefs: num = %d\n", count);
-# endif
-
-  raw = (raw_linedef_t *) lump->data;
+  int i, count;
+  const raw_linedef_t *raw = ReadLevelRecords("LINEDEFS","Linedefs",
+      sizeof(raw_linedef_t),&count,FALSE,__func__);
 
   for (i=0; i < count; i++, raw++)
   {
@@ -476,7 +422,6 @@ static void GetLinedefs(void)
         (line->left->sector == line->right->sector));
 
     line->index = i;
-    line->source_index = i;
   }
 }
 
@@ -519,8 +464,6 @@ static int SegCompare(const void *p1, const void *p2)
 
 /* ----- writing routines ------------------------------ */
 
-
-static int real_vert_num = 0;
 
 // 16.16 fixed point, rounded to nearest.  Truncating made a computed
 // coordinate like 37.9999999 come out as 37.99998 (whole part 37), and the
@@ -573,14 +516,26 @@ static unsigned VertexOutputSlot(lump_t *lump, const raw_vertex_t *raw,
   return h;
 }
 
+static void CheckOutputLimit(int count,int soft_limit,int hard_limit,int flag)
+{
+  if (count > hard_limit)
+    MarkHardFailure(flag);
+  else if (count > soft_limit)
+    MarkSoftFailure(flag);
+}
+
+static void CheckRecordLimit(int count,int flag)
+{
+  CheckOutputLimit(count,D64_SIGNED_RECORD_LIMIT,D64_UNSIGNED_RECORD_LIMIT,flag);
+}
+
 static void PutVertices(void)
 {
-  int count, i, reused = 0;
+  int count, i, real_vert_num, reused = 0;
   lump_t *lump;
   unsigned capacity = 16;
   int *table;
 
-  DisplayTicker();
 
   lump = CreateLevelLump("VERTEXES");
   while (capacity / 2 < (unsigned)num_vertices)
@@ -592,7 +547,7 @@ static void PutVertices(void)
     raw_vertex_t raw;
     vertex_t *vert = lev_vertices[i];
 
-	if(vert->index & IS_GL_VERTEX)
+    if (vert->generated)
       continue;
 
     raw.x = SINT32(VertexFixed(vert->x));
@@ -611,14 +566,14 @@ static void PutVertices(void)
   real_vert_num = count;
 
   {
-    int gl_count = 0;
+    int generated_count = 0;
 
     for (i=0; i < num_vertices; i++)
     {
       raw_vertex_t raw;
       vertex_t *vert = lev_vertices[i];
 
-      if (! (vert->index & IS_GL_VERTEX))
+      if (!vert->generated)
         continue;
 
       // vertices left over after CompactBspTree() are dropped
@@ -640,13 +595,13 @@ static void PutVertices(void)
         continue;
       }
 
-      vert->index = real_vert_num + gl_count;
+      vert->index = real_vert_num + generated_count;
       table[slot] = vert->index + 1;
-      gl_count++;
+      generated_count++;
 
       AppendLevelLump(lump, &raw, sizeof(raw));
     }
-    count = real_vert_num + gl_count;
+    count = real_vert_num + generated_count;
   }
 
   UtilFree(table);
@@ -657,10 +612,7 @@ static void PutVertices(void)
   // Vertex numbers are int16 in the Doom 64 engine (the original reads
   // them as signed shorts), so only indices 0..32767 are valid there.
   // The file format itself has 16 bits for the number.
-  if (count > VERTEX_HARD_LIMIT)
-    MarkHardFailure(LIMIT_VERTEXES);
-  else if (count > VERTEX_SOFT_LIMIT)
-    MarkSoftFailure(LIMIT_VERTEXES);
+  CheckOutputLimit(count,VERTEX_SOFT_LIMIT,VERTEX_HARD_LIMIT,LIMIT_VERTEXES);
 }
 
 static void PutLeafs(void)
@@ -670,7 +622,6 @@ static void PutLeafs(void)
 	int j = 0;
 	int idx = 0;
 
-	DisplayTicker();
 
 	lump = CreateLevelLump("LEAFS");
 
@@ -694,7 +645,7 @@ static void PutLeafs(void)
 			//printf("%i : %i %i\n", seg->index, seg->start->index, seg->end->index);
 
 			AppendLevelLump(lump, &v, 2);
-			if(seg->linedef && !(vert->index & IS_GL_VERTEX))
+			if(seg->linedef)
 			{
 				AppendLevelLump(lump, &idx, 2);
 				idx++;
@@ -712,7 +663,6 @@ static void PutSectors(void)
   int i;
   lump_t *lump = CreateLevelLump("SECTORS");
 
-  DisplayTicker();
 
   for (i=0; i < num_sectors; i++)
   {
@@ -738,10 +688,7 @@ static void PutSectors(void)
     AppendLevelLump(lump, &raw, sizeof(raw));
   }
 
-  if (num_sectors > D64_UNSIGNED_RECORD_LIMIT)
-    MarkHardFailure(LIMIT_SECTORS);
-  else if (num_sectors > D64_SIGNED_RECORD_LIMIT)
-    MarkSoftFailure(LIMIT_SECTORS);
+  CheckRecordLimit(num_sectors,LIMIT_SECTORS);
 }
 
 static void PutSidedefs(void)
@@ -749,7 +696,6 @@ static void PutSidedefs(void)
   int i;
   lump_t *lump = CreateLevelLump("SIDEDEFS");
 
-  DisplayTicker();
 
   for (i=0; i < num_sidedefs; i++)
   {
@@ -769,10 +715,7 @@ static void PutSidedefs(void)
     AppendLevelLump(lump, &raw, sizeof(raw));
   }
 
-  if (num_sidedefs > D64_UNSIGNED_RECORD_LIMIT)
-    MarkHardFailure(LIMIT_SIDEDEFS);
-  else if (num_sidedefs > D64_SIGNED_RECORD_LIMIT)
-    MarkSoftFailure(LIMIT_SIDEDEFS);
+  CheckRecordLimit(num_sidedefs,LIMIT_SIDEDEFS);
 }
 
 static void PutLinedefs(void)
@@ -780,7 +723,6 @@ static void PutLinedefs(void)
   int i;
   lump_t *lump = CreateLevelLump("LINEDEFS");
 
-  DisplayTicker();
 
   for (i=0; i < num_linedefs; i++)
   {
@@ -805,18 +747,20 @@ static void PutLinedefs(void)
     AppendLevelLump(lump, &raw, sizeof(raw));
   }
 
-  if (num_linedefs > D64_UNSIGNED_RECORD_LIMIT)
-    MarkHardFailure(LIMIT_LINEDEFS);
-  else if (num_linedefs > D64_SIGNED_RECORD_LIMIT)
-    MarkSoftFailure(LIMIT_LINEDEFS);
+  CheckRecordLimit(num_linedefs,LIMIT_LINEDEFS);
 }
 
-static INLINE_G uint16_g VertexIndex16Bit(const vertex_t *v)
+static raw_seg_t EncodeSeg(const vertex_t *start,const vertex_t *end,
+    int line,int side,angle_g angle,int dist)
 {
-  if (v->index & IS_GL_VERTEX)
-    return (uint16_g) ((v->index & ~IS_GL_VERTEX) | 0x8000U);
-
-  return (uint16_g) v->index;
+  raw_seg_t raw;
+  raw.start = UINT16(start->index);
+  raw.end = UINT16(end->index);
+  raw.angle = UINT16(TransformAngle(angle));
+  raw.linedef = UINT16(line);
+  raw.flip = UINT16(side);
+  raw.dist = UINT16(dist);
+  return raw;
 }
 
 static void PutSegs(void)
@@ -824,7 +768,6 @@ static void PutSegs(void)
   int i, count;
   lump_t *lump = CreateLevelLump("SEGS");
 
-  DisplayTicker();
 
   // sort segs into ascending index
   qsort(segs, num_segs, sizeof(seg_t *), SegCompare);
@@ -838,12 +781,8 @@ static void PutSegs(void)
     if (! seg->linedef || seg->degenerate)
       continue;
 
-    raw.start   = UINT16(VertexIndex16Bit(seg->start));
-    raw.end     = UINT16(VertexIndex16Bit(seg->end));
-    raw.angle   = UINT16(TransformAngle(seg->p_angle));
-    raw.linedef = UINT16(seg->linedef->index);
-    raw.flip    = UINT16(seg->side);
-    raw.dist    = UINT16(TransformSegDist(seg));
+    raw = EncodeSeg(seg->start,seg->end,seg->linedef->index,seg->side,
+                    seg->p_angle,TransformSegDist(seg));
 
     AppendLevelLump(lump, &raw, sizeof(raw));
 
@@ -874,20 +813,13 @@ static void PutSegs(void)
       continue;
     if (count >= D64_UNSIGNED_RECORD_LIMIT) { MarkHardFailure(LIMIT_SEGS); break; }
     if (!line->right) { a = line->end; b = line->start; }
-    raw.start = UINT16(VertexIndex16Bit(a));
-    raw.end = UINT16(VertexIndex16Bit(b));
-    raw.angle = UINT16(TransformAngle(UtilComputeAngle(b->x-a->x,b->y-a->y)));
-    raw.linedef = UINT16(line->index);
-    raw.flip = UINT16(line->right ? 0 : 1);
-    raw.dist = 0;
+    raw = EncodeSeg(a,b,line->index,line->right ? 0 : 1,
+                    UtilComputeAngle(b->x-a->x,b->y-a->y),0);
     AppendLevelLump(lump, &raw, sizeof(raw));
     count++;
   }
 
-  if (count > D64_UNSIGNED_RECORD_LIMIT)
-    MarkHardFailure(LIMIT_SEGS);
-  else if (count > D64_SIGNED_RECORD_LIMIT)
-    MarkSoftFailure(LIMIT_SEGS);
+  CheckRecordLimit(count,LIMIT_SEGS);
 }
 
 static void PutSubsecs(void)
@@ -895,7 +827,6 @@ static void PutSubsecs(void)
   int i;
   lump_t *lump;
 
-  DisplayTicker();
 
   lump = CreateLevelLump("SSECTORS");
 
@@ -921,6 +852,26 @@ static void PutSubsecs(void)
 
 static int node_cur_index;
 
+static raw_bbox_t EncodeBounds(const bbox_t *bounds)
+{
+  raw_bbox_t raw;
+  raw.minx = SINT16(bounds->minx);
+  raw.miny = SINT16(bounds->miny);
+  raw.maxx = SINT16(bounds->maxx);
+  raw.maxy = SINT16(bounds->maxy);
+  return raw;
+}
+
+static uint16_g EncodeChild(const child_t *child,const char *side,int index)
+{
+  if (child->node)
+    return UINT16(child->node->index);
+  if (child->subsec)
+    return UINT16(child->subsec->index | D64_NODE_SUBSECTOR_FLAG);
+  InternalError("Bad %s child in node %d", side, index);
+  return 0; // InternalError does not return.
+}
+
 static void PutOneNode(node_t *node, lump_t *lump)
 {
   raw_node_t raw;
@@ -938,29 +889,10 @@ static void PutOneNode(node_t *node, lump_t *lump)
   raw.dx = SINT16(node->dx / (node->too_long ? 2 : 1));
   raw.dy = SINT16(node->dy / (node->too_long ? 2 : 1));
 
-  raw.b1.minx = SINT16(node->r.bounds.minx);
-  raw.b1.miny = SINT16(node->r.bounds.miny);
-  raw.b1.maxx = SINT16(node->r.bounds.maxx);
-  raw.b1.maxy = SINT16(node->r.bounds.maxy);
-
-  raw.b2.minx = SINT16(node->l.bounds.minx);
-  raw.b2.miny = SINT16(node->l.bounds.miny);
-  raw.b2.maxx = SINT16(node->l.bounds.maxx);
-  raw.b2.maxy = SINT16(node->l.bounds.maxy);
-
-  if (node->r.node)
-    raw.right = UINT16(node->r.node->index);
-  else if (node->r.subsec)
-    raw.right = UINT16(node->r.subsec->index | D64_NODE_SUBSECTOR_FLAG);
-  else
-    InternalError("Bad right child in node %d", node->index);
-
-  if (node->l.node)
-    raw.left = UINT16(node->l.node->index);
-  else if (node->l.subsec)
-    raw.left = UINT16(node->l.subsec->index | D64_NODE_SUBSECTOR_FLAG);
-  else
-    InternalError("Bad left child in node %d", node->index);
+  raw.b1 = EncodeBounds(&node->r.bounds);
+  raw.b2 = EncodeBounds(&node->l.bounds);
+  raw.right = EncodeChild(&node->r,"right",node->index);
+  raw.left = EncodeChild(&node->l,"left",node->index);
 
   AppendLevelLump(lump, &raw, sizeof(raw));
 
@@ -976,7 +908,6 @@ static void PutNodes(char *name, node_t *root)
 {
   lump_t *lump;
 
-  DisplayTicker();
 
   lump = CreateLevelLump(name);
 
@@ -1002,19 +933,9 @@ static void PutNodes(char *name, node_t *root)
 //
 void LoadLevel(void)
 {
-  char *message;
-
-  const char *level_name = GetLevelName();
-
-  message = UtilFormat("Building nodes on %s", level_name);
- 
-  DisplaySetBarText(1, message);
-
   PrintVerbose("\n\n");
-  PrintMsg("%s\n", message);
+  PrintMsg("Building nodes on %s\n", GetLevelName());
   PrintVerbose("\n");
-
-  UtilFree(message);
 
   GetVertices();
   GetSectors();

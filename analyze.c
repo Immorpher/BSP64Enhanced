@@ -183,7 +183,6 @@ void DetectDuplicateVertices(void)
   int i;
   uint16_g *array = UtilCalloc(num_vertices * sizeof(uint16_g));
 
-  DisplayTicker();
 
   // sort array of indices
   for (i=0; i < num_vertices; i++)
@@ -229,7 +228,6 @@ void MergeLegacyFlaggedLineSidedefs(void)
   int i;
   linedef_t **first = NULL;
 
-  DisplayTicker();
 
   for (i=0; i < num_linedefs; i++)
   {
@@ -272,7 +270,6 @@ void DetectDuplicateSidedefs(void)
   int i;
   uint16_g *array = UtilCalloc(num_sidedefs * sizeof(uint16_g));
 
-  DisplayTicker();
 
   // sort array of indices
   for (i=0; i < num_sidedefs; i++)
@@ -302,7 +299,6 @@ void PruneLinedefs(void)
   int i;
   int new_num;
 
-  DisplayTicker();
 
   // scan all linedefs
   for (i=0, new_num=0; i < num_linedefs; i++)
@@ -361,7 +357,6 @@ void PruneVertices(void)
   int new_num;
   int unused = 0;
 
-  DisplayTicker();
 
   // scan all vertices
   for (i=0, new_num=0; i < num_vertices; i++)
@@ -401,7 +396,6 @@ void PruneVertices(void)
   if (new_num == 0)
     FatalError("Couldn't find any Vertices");
  
-  num_normal_vert = num_vertices;
 }
 
 void PruneSidedefs(void)
@@ -410,7 +404,6 @@ void PruneSidedefs(void)
   int new_num;
   int unused = 0;
 
-  DisplayTicker();
 
   // scan all sidedefs
   for (i=0, new_num=0; i < num_sidedefs; i++)
@@ -422,9 +415,6 @@ void PruneSidedefs(void)
     
     if (S->ref_count == 0)
     {
-      if (S->sector)
-        S->sector->ref_count--;
-
       if (S->equiv == NULL)
         unused++;
 
@@ -522,7 +512,6 @@ void DetectOverlappingLines(void)
   int *array = UtilCalloc(num_linedefs * sizeof(int));
   int count = 0;
 
-  DisplayTicker();
 
   // sort array of indices
   for (i=0; i < num_linedefs; i++)
@@ -615,7 +604,6 @@ void CalculateWallTips(void)
   sector_t *left;
   sector_t *right;
 
-  DisplayTicker();
 
   for (i=0; i < num_linedefs; i++)
   {
@@ -669,8 +657,8 @@ vertex_t *NewVertexFromSplitSeg(seg_t *seg, float_g x, float_g y)
 
   vert->ref_count = seg->partner ? 4 : 2;
 
-  vert->index = num_gl_vert | IS_GL_VERTEX;
-  num_gl_vert++;
+  vert->index = num_vertices - 1;
+  vert->generated = TRUE;
 
   // compute wall_tip info
 

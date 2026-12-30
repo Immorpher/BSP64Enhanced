@@ -18,8 +18,8 @@
 //
 //------------------------------------------------------------------------
 
-#ifndef __GLBSP_LEVEL_H__
-#define __GLBSP_LEVEL_H__
+#ifndef BSP64_LEVEL_H
+#define BSP64_LEVEL_H
 
 #include "structs.h"
 #include "wad.h"
@@ -54,9 +54,10 @@ typedef struct vertex_s
   // coordinates
   float_g x, y;
 
-  // vertex index.  Always valid after loading and pruning of unused
-  // vertices has occurred.  For GL vertices, bit 30 will be set.
+  // Vertex index in the authored array or the final VERTEXES lump.
+  // Generated vertices have provisional indices until PutVertices().
   int index;
+  int generated;
 
   // reference count.  When building normal node info, unused vertices
   // will be pruned.
@@ -79,17 +80,11 @@ typedef struct vertex_s
 }
 vertex_t;
 
-#define IS_GL_VERTEX  (1 << 30)
-
 
 typedef struct sector_s
 {
   // sector index.  Always valid after loading & pruning.
   int index;
-
-  // reference count.  When building normal nodes, unused sectors will
-  // be pruned.
-  int ref_count;
 
   // heights
   int floor_h, ceil_h;
@@ -226,8 +221,7 @@ typedef struct seg_s
 
   // when 1, this seg has become zero length (integer rounding of the
   // start and end vertices produces the same location).  It should be
-  // ignored when writing the SEGS or V1 GL_SEGS lumps.  [Note: there
-  // won't be any of these when writing the V2 GL_SEGS lump].
+  // ignored when writing the SEGS lump.
   int degenerate;
  
   // the superblock that contains this seg, or NULL if the seg is no
@@ -300,8 +294,7 @@ typedef struct node_s
   child_t r;
   child_t l;
 
-  // node index.  Only valid once the NODES or GL_NODES lump has been
-  // created.
+  // Node index, valid once the NODES lump has been created.
   int index;
 
   // the node is too long, and the (dx,dy) values should be halved
@@ -352,8 +345,6 @@ extern int num_segs;
 extern int num_subsecs;
 extern int num_nodes;
 
-extern int num_normal_vert;
-extern int num_gl_vert;
 extern int num_complete_seg;
 
 
@@ -389,4 +380,4 @@ void FreeLevel(void);
 // save the newly computed NODE info etc..
 void SaveLevel(node_t *root_node);
 
-#endif /* __GLBSP_LEVEL_H__ */
+#endif /* BSP64_LEVEL_H */
