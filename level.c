@@ -71,89 +71,140 @@ int num_things = 0;
 
 static LEVELARRAY(seg_t,     segs,       num_segs)
 static LEVELARRAY(subsec_t,  subsecs,    num_subsecs)
-static LEVELARRAY(node_t,    nodes,      num_nodes)
-static LEVELARRAY(wall_tip_t,wall_tips,  num_wall_tips)
+int num_nodes;
+static int num_wall_tips;
 
 int num_complete_seg = 0;
 
 
 /* ----- allocation routines ---------------------------- */
 
-#define ALLIGATOR(TYPE, BASEVAR, NUMVAR)  \
-{  \
-  if ((NUMVAR % ALLOC_BLKNUM) == 0)  \
-  {  \
-    BASEVAR = UtilRealloc(BASEVAR, (NUMVAR + ALLOC_BLKNUM) *   \
-        sizeof(TYPE *));  \
-  }  \
-  BASEVAR[NUMVAR] = (TYPE *) UtilCalloc(sizeof(TYPE));  \
-  NUMVAR += 1;  \
-  return BASEVAR[NUMVAR - 1];  \
+// Source geometry may be pruned individually. BSP records, on the other
+// hand, are only released together at the end of a build (including trials).
+// Use typed blocks for the latter so every record has a stable, aligned
+// address and starts zeroed, without a heap allocation for each object.
+#define POOL_BLKNUM 256
+
+#define DEFINE_LEVEL_POOL(TYPE, NAME, NUMVAR) \
+  typedef struct NAME##Block_s { \
+    struct NAME##Block_s *next; \
+    TYPE records[POOL_BLKNUM]; \
+  } NAME##Block; \
+  static NAME##Block *NAME##Blocks; \
+  static TYPE *Alloc##NAME(void) \
+  { \
+    int slot = NUMVAR % POOL_BLKNUM; \
+    if (slot == 0) \
+    { \
+      NAME##Block *block = UtilCalloc(sizeof(*block)); \
+      block->next = NAME##Blocks; \
+      NAME##Blocks = block; \
+    } \
+    NUMVAR++; \
+    return &NAME##Blocks->records[slot]; \
+  } \
+  static void Free##NAME##Blocks(void) \
+  { \
+    while (NAME##Blocks) \
+    { \
+      NAME##Block *block = NAME##Blocks; \
+      NAME##Blocks = block->next; \
+      UtilFree(block); \
+    } \
+    NUMVAR = 0; \
+  }
+
+DEFINE_LEVEL_POOL(seg_t, Seg, num_segs)
+DEFINE_LEVEL_POOL(subsec_t, Subsec, num_subsecs)
+DEFINE_LEVEL_POOL(node_t, Node, num_nodes)
+DEFINE_LEVEL_POOL(wall_tip_t, WallTip, num_wall_tips)
+
+// Indexed records retain their original pointer arrays and indexing order.
+// Nodes and wall tips only need their linked/tree references and count.
+#define GROW_INDEX(TYPE, BASEVAR, NUMVAR) \
+  if ((NUMVAR % ALLOC_BLKNUM) == 0) \
+    BASEVAR = UtilRealloc(BASEVAR, (NUMVAR + ALLOC_BLKNUM) * sizeof(TYPE *))
+
+#define ALLOC_INDEXED(TYPE, BASEVAR, NUMVAR) \
+{ \
+  GROW_INDEX(TYPE, BASEVAR, NUMVAR); \
+  BASEVAR[NUMVAR] = UtilCalloc(sizeof(TYPE)); \
+  return BASEVAR[NUMVAR++]; \
 }
 
-
 vertex_t *NewVertex(void)
-  ALLIGATOR(vertex_t, lev_vertices, num_vertices)
+  ALLOC_INDEXED(vertex_t, lev_vertices, num_vertices)
 
 linedef_t *NewLinedef(void)
-  ALLIGATOR(linedef_t, lev_linedefs, num_linedefs)
+  ALLOC_INDEXED(linedef_t, lev_linedefs, num_linedefs)
 
 sidedef_t *NewSidedef(void)
-  ALLIGATOR(sidedef_t, lev_sidedefs, num_sidedefs)
+  ALLOC_INDEXED(sidedef_t, lev_sidedefs, num_sidedefs)
 
 sector_t *NewSector(void)
-  ALLIGATOR(sector_t, lev_sectors, num_sectors)
+  ALLOC_INDEXED(sector_t, lev_sectors, num_sectors)
 
 seg_t *NewSeg(void)
-  ALLIGATOR(seg_t, segs, num_segs)
+{
+  int index = num_segs;
+  GROW_INDEX(seg_t, segs, index);
+  return segs[index] = AllocSeg();
+}
 
 subsec_t *NewSubsec(void)
-  ALLIGATOR(subsec_t, subsecs, num_subsecs)
+{
+  int index = num_subsecs;
+  GROW_INDEX(subsec_t, subsecs, index);
+  return subsecs[index] = AllocSubsec();
+}
 
 node_t *NewNode(void)
-  ALLIGATOR(node_t, nodes, num_nodes)
+{
+  return AllocNode();
+}
 
 wall_tip_t *NewWallTip(void)
-  ALLIGATOR(wall_tip_t, wall_tips, num_wall_tips)
+{
+  return AllocWallTip();
+}
 
 
 /* ----- free routines ---------------------------- */
 
-#define FREEMASON(TYPE, BASEVAR, NUMVAR)  \
-{  \
-  int i;  \
-  for (i=0; i < NUMVAR; i++)  \
-    UtilFree(BASEVAR[i]);  \
-  if (BASEVAR)  \
-    UtilFree(BASEVAR);  \
-  BASEVAR = NULL; NUMVAR = 0;  \
+#define FREE_INDEXED(BASEVAR, NUMVAR) \
+{ \
+  int i; \
+  for (i=0; i < NUMVAR; i++) \
+    UtilFree(BASEVAR[i]); \
+  free(BASEVAR); \
+  BASEVAR = NULL; NUMVAR = 0; \
 }
 
-
 static void FreeVertices(void)
-  FREEMASON(vertex_t, lev_vertices, num_vertices)
+  FREE_INDEXED(lev_vertices, num_vertices)
 
 static void FreeLinedefs(void)
-  FREEMASON(linedef_t, lev_linedefs, num_linedefs)
+  FREE_INDEXED(lev_linedefs, num_linedefs)
 
 static void FreeSidedefs(void)
-  FREEMASON(sidedef_t, lev_sidedefs, num_sidedefs)
+  FREE_INDEXED(lev_sidedefs, num_sidedefs)
 
 static void FreeSectors(void)
-  FREEMASON(sector_t, lev_sectors, num_sectors)
+  FREE_INDEXED(lev_sectors, num_sectors)
 
 static void FreeSegs(void)
-  FREEMASON(seg_t, segs, num_segs)
+{
+  free(segs);
+  segs = NULL;
+  FreeSegBlocks();
+}
 
 static void FreeSubsecs(void)
-  FREEMASON(subsec_t, subsecs, num_subsecs)
-
-static void FreeNodes(void)
-  FREEMASON(node_t, nodes, num_nodes)
-
-static void FreeWallTips(void)
-  FREEMASON(wall_tip_t, wall_tips, num_wall_tips)
-
+{
+  free(subsecs);
+  subsecs = NULL;
+  FreeSubsecBlocks();
+}
 
 /* ----- lookup routines ------------------------------ */
 
@@ -980,8 +1031,8 @@ void FreeLevel(void)
   num_things = 0;
   FreeSegs();
   FreeSubsecs();
-  FreeNodes();
-  FreeWallTips();
+  FreeNodeBlocks();
+  FreeWallTipBlocks();
 }
 
 //
