@@ -56,8 +56,6 @@
 #include "wad.h"
 
 
-#define PRECIOUS_MULTIPLY  100
-
 // ---------------------------------------------------------------------
 // Partition cost presets (BSP64 Enhanced).
 //
@@ -539,18 +537,6 @@ static int EvalPartitionWorker(superblock_t *seg_list, seg_t *part,
       continue;
     }
 
-    // -AJA- check for passing through a vertex.  Normally this is fine
-    //       (even ideal), but the vertex could on a sector that we
-    //       DONT want to split, and the normal linedef-based checks
-    //       may fail to detect the sector being cut in half.  Thanks
-    //       to Janis Legzdinsh for spotting this obscure bug.
-
-    if (fa <= DIST_EPSILON || fb <= DIST_EPSILON)
-    {
-      if (check->linedef && check->linedef->is_precious)
-        ADD_COST(0.4 * cur_cost.split * factor * PRECIOUS_MULTIPLY);
-    }
-
     /* check for right side */
     if (a > -DIST_EPSILON && b > -DIST_EPSILON)
     {
@@ -610,15 +596,7 @@ static int EvalPartitionWorker(superblock_t *seg_list, seg_t *part,
 
     info->splits++;
 
-    // If the linedef associated with this seg has a tag >= 900, treat
-    // it as precious; i.e. don't split it unless all other options
-    // are exhausted. This is used to protect deep water and invisible
-    // lifts/stairs from being messed up accidentally by splits.
-
-    if (check->linedef && check->linedef->is_precious)
-      ADD_COST(cur_cost.split * factor * PRECIOUS_MULTIPLY);
-    else
-      ADD_COST(cur_cost.split * factor * (check->linedef ? 1.0 : miniseg_split_weight));
+    ADD_COST(cur_cost.split * factor * (check->linedef ? 1.0 : miniseg_split_weight));
 
     // -AJA- check if the split point is very close to one end, which
     //       is quite an undesirable situation (producing really short
@@ -787,8 +765,7 @@ static int FragCount(superblock_t *seg_list, seg_t *part, int limit)
 // EvalPartition
 //
 // -AJA- Evaluate a partition seg & determine the cost, taking into
-//       account the number of splits, difference between left &
-//       right, and linedefs that are tagged 'precious'.
+//       account the number of splits and difference between left & right.
 //
 // Returns the computed cost, or a negative value if the seg should be
 // skipped altogether.

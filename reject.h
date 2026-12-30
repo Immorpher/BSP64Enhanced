@@ -24,7 +24,7 @@
 #include "structs.h"
 #include "level.h"
 
-// build the reject table and write it into the REJECT lump
+// Preserve a valid REJECT when requested, otherwise rebuild it.
 void PutReject(void);
 
 #endif /* __GLBSP_REJECT_H__ */

@@ -26,7 +26,7 @@
 
 // detection routines
 void DetectDuplicateVertices(void);
-void MergeFlaggedLineSidedefs(void);
+void MergeLegacyFlaggedLineSidedefs(void);
 void DetectDuplicateSidedefs(void);
 void DetectOverlappingLines(void);
 

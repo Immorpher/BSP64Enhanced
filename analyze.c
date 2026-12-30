@@ -74,36 +74,15 @@ static int VertexCompare(const void *p1, const void *p2)
   return (int)A->y - (int)B->y;
 }
 
-// Sidedefs are sorted into classes so that the comparison below is a proper
-// ordering (transitive and consistent).  Previously forced-merge sidedefs were
-// compared against other sidedefs with a different set of rules, which made the
-// ordering inconsistent.  qsort() could then leave sidedefs of the same
-// tag and sector separated by unrelated sidedefs, and since duplicates are only
-// detected between neighbours, some of them were never merged.
-#define SIDECLASS_FORCED  0  // flagged "Merge Sides": merged per tag and sector
-#define SIDECLASS_UNIQUE  1  // never merged (disabled or on a special line)
-#define SIDECLASS_NORMAL  2  // merged when completely identical
-
+// Keep forced groups, protected sides and automatic duplicates disjoint.
+// This makes the sort ordering transitive and keeps each merge group
+// contiguous, with the lowest original index as its representative.
 static int CompareInts(int a, int b)
 {
   if (a < b) return -1;
   if (a > b) return +1;
 
   return 0;
-}
-
-static int SidedefClass(const sidedef_t *S)
-{
-  // immorpher: explicit request to merge takes priority over everything else
-  if (S->merge_side == 1)
-    return SIDECLASS_FORCED;
-
-  // immorpher: do not merge sidedefs if explicitly disabled,
-  // and don't merge sidedefs on special lines
-  if (S->merge_side == 2 || S->on_special)
-    return SIDECLASS_UNIQUE;
-
-  return SIDECLASS_NORMAL;
 }
 
 static int SidedefSectorCompare(const sidedef_t *A, const sidedef_t *B)
@@ -115,84 +94,81 @@ static int SidedefSectorCompare(const sidedef_t *A, const sidedef_t *B)
   return CompareInts(A->sector->index, B->sector->index);
 }
 
-// Doom 64 does not draw the "BLANK" texture, and a "?" (missing) texture slot
-// is only ever a placeholder.  When all three slots of a sidedef hold one of
-// these, its X and Y offsets cannot be seen and so need not be compared.
-// (Sidedefs on scrollers, switches, tagged lines and so on never get here:
-// they are never merged, see SidedefClass().)  The values are the hashes of
-// the texture names that Doom 64 EX uses for the sidedef texture fields.
+// Doom 64 does not draw BLANK, and "?" is a missing texture placeholder.
+// Their offsets cannot be seen when all three texture slots are blank.
+// Protected sidedefs (e.g. scrollers and switches) never use this rule.
 #define TEXHASH_MISSING  111    // "?"
 #define TEXHASH_BLANK    58801  // "BLANK"
 
-static int SidedefOffsetsUnseen(const sidedef_t *S)
+static int TextureOffsetUnseen(int texture)
 {
-  return (S->upper_index == TEXHASH_BLANK || S->upper_index == TEXHASH_MISSING) &&
-         (S->lower_index == TEXHASH_BLANK || S->lower_index == TEXHASH_MISSING) &&
-         (S->mid_index   == TEXHASH_BLANK || S->mid_index   == TEXHASH_MISSING);
+  return texture == TEXHASH_BLANK || texture == TEXHASH_MISSING;
 }
 
-// returns zero when the two sidedefs can be merged into one
+static int SidedefOffsetsUnseen(const sidedef_t *S)
+{
+  return TextureOffsetUnseen(S->upper_index) &&
+         TextureOffsetUnseen(S->lower_index) &&
+         TextureOffsetUnseen(S->mid_index);
+}
+
+// Explicit merge groups ignore textures and offsets, but retain sector
+// ownership. Legacy line-level redirection is handled in a separate pass.
+static int CompareForcedSidedefs(const sidedef_t *A, const sidedef_t *B)
+{
+  int result = CompareInts(A->merge_tag, B->merge_tag);
+  if (result != 0) return result;
+
+  return SidedefSectorCompare(A, B);
+}
+
+// Automatic compression compares effective sidedef data only.
+static int CompareAutomaticSidedefs(const sidedef_t *A, const sidedef_t *B)
+{
+  int unseen_a, unseen_b;
+  int result = SidedefSectorCompare(A, B);
+  if (result != 0) return result;
+
+  // Normalize each side independently, preserving a proper sort ordering.
+  unseen_a = SidedefOffsetsUnseen(A);
+  unseen_b = SidedefOffsetsUnseen(B);
+  result = CompareInts(unseen_a ? 0 : A->x_offset,
+                       unseen_b ? 0 : B->x_offset);
+  if (result != 0) return result;
+  result = CompareInts(unseen_a ? 0 : A->y_offset,
+                       unseen_b ? 0 : B->y_offset);
+  if (result != 0) return result;
+
+  result = CompareInts(A->upper_index, B->upper_index);
+  if (result != 0) return result;
+  result = CompareInts(A->lower_index, B->lower_index);
+  if (result != 0) return result;
+  return CompareInts(A->mid_index, B->mid_index);
+}
+
+// Returns zero when the two sidedefs may share a single record.
 static int SidedefEquivCompare(int side1, int side2)
 {
-  sidedef_t *A = lev_sidedefs[side1];
-  sidedef_t *B = lev_sidedefs[side2];
+  const sidedef_t *A = lev_sidedefs[side1];
+  const sidedef_t *B = lev_sidedefs[side2];
 
-  int class1, class2, result;
-
-  // a sidedef is always the same as itself
   if (side1 == side2)
     return 0;
 
-  class1 = SidedefClass(A);
-  class2 = SidedefClass(B);
+  if (A->merge_policy != B->merge_policy)
+    return CompareInts(A->merge_policy, B->merge_policy);
 
-  if (class1 != class2)
-    return CompareInts(class1, class2);
-
-  switch (class1)
+  switch (A->merge_policy)
   {
-    case SIDECLASS_FORCED:
-      // immorpher: force the merger of appropriately flagged and tagged
-      // sidedefs.  A sidedef can only belong to one sector though.
-      result = CompareInts(A->tag, B->tag);
-      if (result != 0) return result;
+    case SIDE_MERGE_FORCED:
+      return CompareForcedSidedefs(A, B);
 
-      return SidedefSectorCompare(A, B);
-
-    case SIDECLASS_UNIQUE:
+    case SIDE_MERGE_PROTECTED:
       return CompareInts(side1, side2);
+
+    default:
+      return CompareAutomaticSidedefs(A, B);
   }
-
-  // merge sidedefs if identical
-  result = SidedefSectorCompare(A, B);
-  if (result != 0) return result;
-
-  // compare offsets, where the offsets of a sidedef which cannot show them
-  // count as zero.  (This must be done for each sidedef separately, to keep
-  // the comparison a proper ordering.)
-  {
-    int ax = SidedefOffsetsUnseen(A) ? 0 : A->x_offset;
-    int ay = SidedefOffsetsUnseen(A) ? 0 : A->y_offset;
-    int bx = SidedefOffsetsUnseen(B) ? 0 : B->x_offset;
-    int by = SidedefOffsetsUnseen(B) ? 0 : B->y_offset;
-
-    result = CompareInts(ax, bx);
-    if (result != 0) return result;
-
-    result = CompareInts(ay, by);
-    if (result != 0) return result;
-  }
-
-  // compare textures
-
-  //dma 3-9-2025: for doom 64
-  result = CompareInts(A->upper_index, B->upper_index);
-  if (result != 0) return result;
-
-  result = CompareInts(A->lower_index, B->lower_index);
-  if (result != 0) return result;
-
-  return CompareInts(A->mid_index, B->mid_index);
 }
 
 // qsort() callback.  Sidedefs that can be merged end up next to each other,
@@ -240,15 +216,26 @@ void DetectDuplicateVertices(void)
   UtilFree(array);
 }
 
-// immorpher: lines flagged "Merge Sides" share the sidedefs of the first
-// flagged line (in linedef order) that has the same tag, regardless of sector,
-// textures and offsets.  This is done per linedef (rather than comparing
-// sidedefs) so that nothing can be missed.  Must run before the generic
-// duplicate sidedef detection.
-void MergeFlaggedLineSidedefs(void)
+// Redirect an existing sidedef reference, keeping both reference counts
+// balanced. Callers guarantee that the old and new sides exist.
+static void ReplaceSidedefReference(sidedef_t **slot, sidedef_t *replacement)
+{
+  if (*slot == replacement)
+    return;
+
+  (*slot)->ref_count--;
+  *slot = replacement;
+  replacement->ref_count++;
+}
+
+// Compatibility pass for the legacy linedef bit. Unlike ENHANCED's
+// tag-and-sector merge groups, the old bit redirects existing front/back
+// sides to those of the first flagged line with that tag, even across
+// sectors. Keep that behavior separate from automatic compression.
+void MergeLegacyFlaggedLineSidedefs(void)
 {
   int i;
-  linedef_t **first = UtilCalloc(65536 * sizeof(linedef_t *));
+  linedef_t **first = NULL;
 
   DisplayTicker();
 
@@ -257,8 +244,13 @@ void MergeFlaggedLineSidedefs(void)
     linedef_t *L = lev_linedefs[i];
     linedef_t *F;
 
-    if (! (L->texture_flags & LINEFLAG_COMB_SIDEDEF))
+    if (!(L->texture_flags & LINEFLAG_COMB_SIDEDEF))
       continue;
+
+    // Most maps have no legacy merge flags; avoid allocating the tag table
+    // unless this compatibility pass actually needs it.
+    if (!first)
+      first = UtilCalloc(65536 * sizeof(linedef_t *));
 
     F = first[L->tag & 0xFFFF];
 
@@ -268,27 +260,19 @@ void MergeFlaggedLineSidedefs(void)
       continue;
     }
 
-    // only replace sides that exist on both lines, so one-sided lines
-    // do not gain a second side (or lose theirs)
-    if (L->right && F->right && L->right != F->right)
-    {
-      L->right->ref_count--;
-      L->right = F->right;
-      L->right->ref_count++;
-    }
+    // Only replace sides present on both lines.
+    if (L->right && F->right)
+      ReplaceSidedefReference(&L->right, F->right);
 
-    if (L->left && F->left && L->left != F->left)
-    {
-      L->left->ref_count--;
-      L->left = F->left;
-      L->left->ref_count++;
-    }
+    if (L->left && F->left)
+      ReplaceSidedefReference(&L->left, F->left);
 
     L->self_ref = (L->left && L->right &&
         (L->left->sector == L->right->sector));
   }
 
-  UtilFree(first);
+  if (first)
+    UtilFree(first);
 }
 
 void DetectDuplicateSidedefs(void)
@@ -348,20 +332,12 @@ void PruneLinedefs(void)
       L->end->ref_count++;
     }
 
-    // handle duplicated sidedefs
+    // Follow the same canonical sidedef references as the merge passes.
     while (L->right && L->right->equiv)
-    {
-      L->right->ref_count--;
-      L->right = L->right->equiv;
-      L->right->ref_count++;
-    }
+      ReplaceSidedefReference(&L->right, L->right->equiv);
 
     while (L->left && L->left->equiv)
-    {
-      L->left->ref_count--;
-      L->left = L->left->equiv;
-      L->left->ref_count++;
-    }
+      ReplaceSidedefReference(&L->left, L->left->equiv);
 
     // remove zero length lines
     if (L->zero_len)

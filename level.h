@@ -87,10 +87,6 @@ typedef struct sector_s
   // sector index.  Always valid after loading & pruning.
   int index;
 
-  // allow segs from other sectors to coexist in a subsector.
-  char coalesce;
-
-
   // reference count.  When building normal nodes, unused sectors will
   // be pruned.
   int ref_count;
@@ -114,6 +110,17 @@ typedef struct sector_s
 }
 sector_t;
 
+
+// A loaded sidedef starts eligible for automatic compression (zeroed by
+// NewSidedef). Any protected reference disables it unless an explicit
+// Merge Sides reference overrides that protection.
+typedef enum
+{
+  SIDE_MERGE_AUTO = 0,
+  SIDE_MERGE_FORCED,
+  SIDE_MERGE_PROTECTED
+}
+sidedef_merge_t;
 
 typedef struct sidedef_s
 {
@@ -139,13 +146,8 @@ typedef struct sidedef_s
   // previous one.  Only used during the pruning phase.
   struct sidedef_s *equiv;
 
-  // this is true if the sidedef is on a special line.  We don't merge
-  // these sidedefs together, as they might scroll, or change texture
-  // when a switch is pressed.
-  int on_special;
-  
-  int merge_side; // immorpher: special flag to force the merger of sidedefs of same tag, 0 = indeterminate, 1 = always merge, 2 = never merge
-  int tag; // immorpher: store tag for potential merger of sidedefs
+  sidedef_merge_t merge_policy;
+  int merge_tag; // first explicit Merge Sides reference's tag
 }
 sidedef_t;
 
@@ -160,9 +162,6 @@ typedef struct linedef_s
 
   // line is marked two-sided
   char two_sided;
-
-  // prefer not to split
-  char is_precious;
 
   // zero length (line should be totally ignored)
   char zero_len;

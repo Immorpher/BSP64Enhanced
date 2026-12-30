@@ -2309,14 +2309,13 @@ static void BuildTable(void)
 
 
 //
-// PutReject
+// RebuildReject
 //
 // Builds a reject table from real line of sight between sectors, see
 // the notes at the top of this file.
 //
-void PutReject(void)
+static void RebuildReject(size_t reject_size)
 {
-  size_t reject_size;
   unsigned char *matrix;
   lump_t *lump;
   int view, target;
@@ -2325,7 +2324,6 @@ void PutReject(void)
 
   rej_sectors = num_sectors;
 
-  reject_size = ((size_t) rej_sectors * rej_sectors + 7) / 8;
   matrix = calloc(reject_size + 1, 1);
   if (! matrix) FatalError("Out of memory (reject lump)");
 
@@ -2369,4 +2367,47 @@ void PutReject(void)
   free(matrix);
   free(rej_table);
   rej_table = NULL;
+}
+
+
+// Preserve a correctly sized source matrix when requested, except for
+// explicit ENHANCED blind-sector exclusions. Do not keep a missing or
+// wrong-sized table: its bit indices would not match the current sectors.
+void PutReject(void)
+{
+  size_t reject_size = ((size_t)num_sectors * num_sectors + 7) / 8;
+
+  if (cur_info->no_reject)
+  {
+    lump_t *lump = FindLevelLump("REJECT");
+
+    if (!lump)
+      PrintMsg("REJECT: -noreject requested, but the lump is missing; rebuilding.\n");
+    else if ((size_t)lump->length != reject_size)
+      PrintMsg("REJECT: -noreject requested, but the lump is %d bytes "
+               "(expected %lu for %d sectors); rebuilding.\n",
+               lump->length, (unsigned long)reject_size, num_sectors);
+    else if (reject_size && !lump->data)
+      PrintMsg("REJECT: -noreject requested, but the lump has no data; rebuilding.\n");
+    else
+    {
+      unsigned char *matrix = lump->data;
+      int a, b;
+
+      // As before, ENHANCED blind sectors take precedence over preservation.
+      // Leave all other bits (including unused padding bits) untouched.
+      for (a = 0; a < num_sectors; a++) if (EnhancedBlind(a))
+        for (b = 0; b < num_sectors; b++) if (a != b)
+        {
+          size_t x = (size_t)a * num_sectors + b;
+          size_t y = (size_t)b * num_sectors + a;
+          matrix[x >> 3] |= 1 << (x & 7);
+          matrix[y >> 3] |= 1 << (y & 7);
+        }
+
+      return;
+    }
+  }
+
+  RebuildReject(reject_size);
 }

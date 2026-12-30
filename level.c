@@ -275,9 +275,6 @@ static void GetSectors(void)
     sector->tag = UINT16(raw->tag);
 	sector->flag = UINT16(raw->flag);
 
-    sector->coalesce = (sector->tag >= 900 && sector->tag < 1000) ?
-        TRUE : FALSE;
-
     /* sector indices never change */
     sector->index = i;
 
@@ -367,55 +364,58 @@ static void GetSidedefs(void)
   }
 }
 
-// immorpher: the engine swaps the texture of a sidedef when a line that has a
-// special (an action type, or a macro) and the switch texture flags is used.
-// Such a sidedef must stay unique, otherwise every line that was merged into
-// it would change texture as well.
-static int LineChangesSidedefTexture(const linedef_t *line)
+// Lines with switches, scrolling textures or tags must not be
+// automatically merged. An action/macro with decal flags can also
+// change a sidedef's texture at runtime.
+static int LineProtectsSidedef(const linedef_t *line)
 {
-  int has_special = (line->action_type != 0) ||
-      (line->use_type & 0x01);  // action type, or macro flag
-
-  return has_special &&
+  int changes_texture = (line->action_type != 0 || (line->use_type & 0x01)) &&
       (line->flags & (LINEFLAG_DECAL_UPPER | LINEFLAG_DECAL_LOWER));
+
+  return changes_texture || line->tag != 0 ||
+      (line->render_flags & (LINEFLAG_SCROLL_LEFT | LINEFLAG_SCROLL_RIGHT |
+                             LINEFLAG_SCROLL_UP | LINEFLAG_SCROLL_DOWN |
+                             LINEFLAG_DISPLAY_LOWER)) ||
+      (line->flags & LINEFLAG_DISPLAY_UPPER);
 }
 
-// immorpher: decide if the sidedef of a line may be merged with other sidedefs.
-// A sidedef can be referenced by more than one line, so the result must not depend
-// on the order the lines are read in: if any of the lines has the "Merge Sides"
-// flag the sidedef is merged using the tag of the first such line, otherwise it is
-// never merged when any of the lines are scrollers/switches/tagged lines.
+// Collect merge policy across all references to a sidedef. The first
+// explicit reference supplies its tag, overriding any automatic protection.
 static void SetSidedefMergeInfo(sidedef_t *side, const linedef_t *line)
 {
-  if ((line->texture_flags & LINEFLAG_COMB_SIDEDEF) || EnhancedMergeSides(line->source_index))
+  if (side->merge_policy == SIDE_MERGE_FORCED)
+    return;
+
+  if ((line->texture_flags & LINEFLAG_COMB_SIDEDEF) ||
+      EnhancedMergeSides(line->source_index))
   {
-    // immorpher: force the merger of sidedefs if flagged
-    if (side->merge_side != 1)
-    {
-      side->merge_side = 1;
-      side->tag = line->tag;
-    }
+    side->merge_policy = SIDE_MERGE_FORCED;
+    side->merge_tag = line->tag;
   }
-  else if (side->merge_side == 0 &&
-      (line->tag != 0 ||
-       (line->render_flags & (LINEFLAG_SCROLL_LEFT | LINEFLAG_SCROLL_RIGHT |
-                             LINEFLAG_SCROLL_UP | LINEFLAG_SCROLL_DOWN | LINEFLAG_DISPLAY_LOWER)) ||
-       (line->flags & LINEFLAG_DISPLAY_UPPER)))
+  else if (LineProtectsSidedef(line))
   {
-    // immorpher: do not merge scrollers/switches/tagged lines
-    side->merge_side = 2;
+    side->merge_policy = SIDE_MERGE_PROTECTED;
   }
 }
 
-static INLINE_G sidedef_t *SafeLookupSidedef(uint16_g num)
+static sidedef_t *ReadLineSidedef(uint16_g num, const linedef_t *line)
 {
+  sidedef_t *side;
+
   if (num == 0xFFFF)
     return NULL;
 
   if ((int)num >= num_sidedefs && (sint16_g)(num) < 0)
     return NULL;
 
-  return LookupSidedef(num);
+  side = LookupSidedef(num);
+  if (side)
+  {
+    side->ref_count++;
+    SetSidedefMergeInfo(side, line);
+  }
+
+  return side;
 }
 
 //
@@ -470,25 +470,9 @@ static void GetLinedefs(void)
     line->tag  = UINT16(raw->tag);
 
     line->two_sided = (line->flags & LINEFLAG_TWO_SIDED) ? TRUE : FALSE;
-    line->is_precious = (line->tag >= 900 && line->tag < 1000) ? 
-        TRUE : FALSE;
 
-    line->right = SafeLookupSidedef(UINT16(raw->sidedef1));
-    line->left  = SafeLookupSidedef(UINT16(raw->sidedef2));
-
-    if (line->right)
-    {
-      line->right->ref_count++;
-      line->right->on_special |= LineChangesSidedefTexture(line) ? 1 : 0;
-	  SetSidedefMergeInfo(line->right, line);
-    }
-
-    if (line->left)
-    {
-      line->left->ref_count++;
-      line->left->on_special |= LineChangesSidedefTexture(line) ? 1 : 0;
-	  SetSidedefMergeInfo(line->left, line);
-    }
+    line->right = ReadLineSidedef(UINT16(raw->sidedef1), line);
+    line->left  = ReadLineSidedef(UINT16(raw->sidedef2), line);
 
     line->self_ref = (line->left && line->right &&
         (line->left->sector == line->right->sector));
@@ -1053,7 +1037,7 @@ void LoadLevel(void)
 
   if (!cur_info->no_prune) // disable packing of sidedefs with no prune
   {
-    MergeFlaggedLineSidedefs();
+    MergeLegacyFlaggedLineSidedefs();
     DetectDuplicateSidedefs();
   }
 
@@ -1110,28 +1094,5 @@ void SaveLevel(node_t *root_node)
 
   PutBlockmap();
 
-  if (!cur_info->no_reject || !FindLevelLump("REJECT"))
-    PutReject();
-  else
-  {
-    int a, b;
-    lump_t *lump = FindLevelLump("REJECT");
-    size_t size = ((size_t)num_sectors * num_sectors + 7) / 8;
-    /* Respect -xr: retain existing visibility except for explicit new
-       metadata exclusions. A wrong-sized matrix needs a normal rebuild. */
-    for (a = 0; a < num_sectors; a++)
-      if (EnhancedBlind(a)) break;
-    if (a < num_sectors)
-    {
-      if ((size_t)lump->length != size || !lump->data) PutReject();
-      else for (; a < num_sectors; a++) if (EnhancedBlind(a))
-        for (b = 0; b < num_sectors; b++) if (a != b)
-        {
-          size_t x = (size_t)a * num_sectors + b;
-          size_t y = (size_t)b * num_sectors + a;
-          ((unsigned char *)lump->data)[x >> 3] |= 1 << (x & 7);
-          ((unsigned char *)lump->data)[y >> 3] |= 1 << (y & 7);
-        }
-    }
-  }
+  PutReject();
 }

@@ -658,9 +658,6 @@ static void SanityCheckSameSector(subsec_t *sub)
     if (! compare->sector)
       continue;
     
-    if (compare->sector->coalesce)
-      continue;
-    
     break;
   }
 
@@ -673,11 +670,6 @@ static void SanityCheckSameSector(subsec_t *sub)
       continue;
 
     if (cur->sector == compare->sector)
-      continue;
- 
-    // All subsectors must come from same sector unless it's marked
-    // "special" with sector tag >= 900. Original idea, Lee Killough
-    if (cur->sector->coalesce)
       continue;
 
     // prevent excessive number of warnings
