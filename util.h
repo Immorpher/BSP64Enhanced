@@ -50,6 +50,15 @@ static inline int UtilComponentRoot(int *parent, int i)
   return i;
 }
 
+// Join components using a stable, lowest-index representative.
+static inline void UtilConnectComponentsLowest(int *parent,int a,int b)
+{
+  a = UtilComponentRoot(parent, a);
+  b = UtilComponentRoot(parent, b);
+  if (a < b) parent[b] = a;
+  else if (b < a) parent[a] = b;
+}
+
 // Hash encoded vertex coordinates for both native and ENHANCED vertex
 // deduplication. Mix the high bits because whole coordinates have zero
 // fractional bits; callers own their table size and collision probing.

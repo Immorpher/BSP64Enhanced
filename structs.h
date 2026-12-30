@@ -69,6 +69,7 @@ static inline size_t D64RejectBytes(size_t sectors)
 /* ------ Sector flags and legacy builder specials -------- */
 
 #define SECTORFLAG_LIQUID       0x0004u
+#define SECTORFLAG_HIDE_AUTOMAP 0x0200u
 #define SECTORSPECIAL_BLIND     999  // legacy BSP64 Enhanced compatibility
 
 /* ------ Linedef activation flags ------------------------ */
